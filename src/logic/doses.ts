@@ -1,9 +1,10 @@
 // Pill-counting logic. Pure functions, no imports, so it can be tested anywhere.
 //
-// Safety rules this file enforces (from the project brief):
-//  - Never more than the allowed amount in a day (1½ for the half-capsule med).
-//  - No make-up doses: a missed dose time can never be "taken" later.
-//  - It never suggests a dose: it only answers "may this be recorded?".
+// Rules (from the project brief, CLAUDE.md "Her control over doses"):
+//  - It's her app: any amount, schedule or count can be set. Nothing is hard-locked.
+//  - A second dose for the same dose time, or more than her usual daily amount,
+//    needs her confirmation first, and is marked "extra" in the diary.
+//  - It never suggests a dose, an extra dose or a make-up dose.
 //  - Every action is a diary entry; undo crosses an entry out, nothing is lost.
 //
 // Amounts are counted in HALVES (2 = 1 capsule, 3 = 1½) so there are no rounding errors.
@@ -20,14 +21,39 @@ export type Med = {
   days: Weekday[]; // days it is scheduled
   times: string[]; // "HH:MM" dose times on those days (one entry per dose)
   usualHalves: number; // usual amount per dose, in halves (2 = 1, 3 = 1½)
-  halfStep: boolean; // she may switch a day between 1 and 1½
+  halfStep: boolean; // show the one-tap 1 / 1½ switch; 1½ then counts as usual
   lowWarningDays: number; // warn when the supply lasts fewer days than this
 };
+
+export const MAX_HALVES = 100; // data sanity only (a typing slip), not a medical limit
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+// Checks her settings make sense as data. Medical choices are hers.
+export function validateMed(med: Med): string[] {
+  const errors: string[] = [];
+  if (!med.name.trim()) errors.push('name');
+  if (!med.days.every((d) => Number.isInteger(d) && d >= 0 && d <= 6)) errors.push('days');
+  const okTime = (t: string) => /^\d{2}:\d{2}$/.test(t) && Number(t.slice(0, 2)) < 24 && Number(t.slice(3)) < 60;
+  if (!med.times.every(okTime)) errors.push('times');
+  const sorted = [...med.times].sort();
+  if (sorted.some((t, i) => i > 0 && t === sorted[i - 1])) errors.push('times');
+  if (!Number.isInteger(med.usualHalves) || med.usualHalves < 1 || med.usualHalves > MAX_HALVES) errors.push('usualHalves');
+  if (!Number.isInteger(med.lowWarningDays) || med.lowWarningDays < 0 || med.lowWarningDays > 90) errors.push('lowWarningDays');
+  return [...new Set(errors)];
+}
+
+export function normalizeTimes(times: string[]): string[] {
+  return [...times].map((t) => {
+    const [h, m] = t.split(':').map(Number);
+    return `${pad2(h)}:${pad2(m)}`;
+  }).sort();
+}
 
 export type Stock = { wholes: number; savedHalves: number };
 
 type Base = { id: string; at: string; localDate: string };
-export type TakeEvent = Base & { kind: 'take'; halves: number; slot: number; scheduled: boolean };
+export type TakeEvent = Base & { kind: 'take'; halves: number; slot: number; scheduled: boolean; extra: boolean };
 export type DayChoiceEvent = Base & { kind: 'dayChoice'; date: string; halves: number };
 export type RefillEvent = Base & { kind: 'refill'; wholes: number };
 export type SetCountEvent = Base & { kind: 'setCount'; wholes: number; savedHalves: number };
@@ -74,9 +100,10 @@ export function formatHalves(halves: number): string {
   return `${whole}${half ? '½' : ''}`;
 }
 
-// Highest amount allowed for ONE dose. For the half-step med that is 1½.
-export function maxHalvesPerDose(med: Med): number {
-  return med.halfStep ? 3 : med.usualHalves;
+// Her usual top amount for ONE dose (1½ for a med with the 1 / 1½ switch).
+// Going above it is allowed; it just asks her to confirm first.
+export function usualMaxPerDose(med: Med): number {
+  return med.halfStep ? Math.max(3, med.usualHalves) : med.usualHalves;
 }
 
 // ---------- the diary ----------
@@ -123,8 +150,8 @@ export function isScheduled(med: Med, date: string): boolean {
 }
 
 // Which dose time a moment belongs to. Each dose time "owns" the part of the day
-// closest to it, so a dose taken a little early or late still counts for it,
-// but a missed dose can never be taken during the next dose's time.
+// closest to it, so a dose taken a little early or late still counts for it.
+// A missed dose is never offered again later; recording one needs confirmation.
 export function slotAt(med: Med, minutes: number): number {
   const times = med.times.map(minutesOf);
   for (let i = 0; i < times.length - 1; i++) {
@@ -134,7 +161,6 @@ export function slotAt(med: Med, minutes: number): number {
 }
 
 export function amountForDay(med: Med, events: MedEvent[], date: string): number {
-  if (!med.halfStep) return med.usualHalves;
   let halves = med.usualHalves;
   for (const e of activeEvents(events)) {
     if (e.kind === 'dayChoice' && e.date === date) halves = e.halves;
@@ -142,81 +168,101 @@ export function amountForDay(med: Med, events: MedEvent[], date: string): number
   return halves;
 }
 
-export type BlockReason = 'alreadyTaken' | 'dailyMax' | 'missedTime';
+// Why a dose needs her confirmation before it is recorded (never a refusal).
+export type Caution = 'alreadyTaken' | 'aboveUsual';
 
 export type TodayStatus = {
   date: string;
   scheduled: boolean;
-  dayHalves: number; // amount chosen for today, per dose
+  dayHalves: number; // amount set for today, per dose
   takes: TakeEvent[]; // what was already taken today (for "already taken at…")
   halvesTakenToday: number;
-  maxHalvesToday: number;
+  usualMaxToday: number;
   currentSlot: number;
-  canTake: boolean;
-  blockReason: BlockReason | null;
+  caution: Caution | null; // for the next dose at today's amount
   stock: Stock;
   savedHalfWaiting: boolean;
   needsCountFix: boolean;
 };
 
+function cautionFor(med: Med, takes: TakeEvent[], scheduled: boolean, slot: number, halves: number): Caution | null {
+  const taken = takes.reduce((sum, e) => sum + e.halves, 0);
+  const usualMaxToday = Math.max(1, med.times.length) * usualMaxPerDose(med);
+  if (takes.some((t) => t.slot === slot) || (!scheduled && takes.length > 0)) return 'alreadyTaken';
+  if (taken + halves > usualMaxToday) return 'aboveUsual';
+  return null;
+}
+
 export function todayStatus(med: Med, events: MedEvent[], now: Date): TodayStatus {
   const date = localDateOf(now);
   const active = activeEvents(events);
   const takes = active.filter((e): e is TakeEvent => e.kind === 'take' && e.localDate === date);
-  const halvesTakenToday = takes.reduce((sum, e) => sum + e.halves, 0);
   const scheduled = isScheduled(med, date);
-  const slots = Math.max(1, med.times.length);
-  const maxHalvesToday = slots * maxHalvesPerDose(med);
   const dayHalves = amountForDay(med, events, date);
   const currentSlot = scheduled ? slotAt(med, now.getHours() * 60 + now.getMinutes()) : 0;
   const stock = stockFrom(events);
-
-  let blockReason: BlockReason | null = null;
-  if (takes.some((t) => t.slot === currentSlot)) blockReason = 'alreadyTaken';
-  else if (halvesTakenToday + dayHalves > maxHalvesToday) blockReason = 'dailyMax';
-  else if (!scheduled && takes.length > 0) blockReason = 'alreadyTaken';
-
   return {
     date,
     scheduled,
     dayHalves,
     takes,
-    halvesTakenToday,
-    maxHalvesToday,
+    halvesTakenToday: takes.reduce((sum, e) => sum + e.halves, 0),
+    usualMaxToday: Math.max(1, med.times.length) * usualMaxPerDose(med),
     currentSlot,
-    canTake: blockReason === null,
-    blockReason,
+    caution: cautionFor(med, takes, scheduled, currentSlot, dayHalves),
     stock,
     savedHalfWaiting: stock.savedHalves > 0,
     needsCountFix: stock.wholes < 0 || stock.savedHalves < 0,
   };
 }
 
-// ---------- actions (each returns a new diary entry, or an error) ----------
+// ---------- actions (each returns a new diary entry, or a reason) ----------
 
-export type Result<T> = { ok: true; event: T } | { ok: false; reason: string };
+export type Result<T> =
+  | { ok: true; event: T }
+  | { ok: false; reason: 'needsConfirm'; caution: Caution; takes: TakeEvent[] }
+  | { ok: false; reason: string };
 
 function base(id: string, now: Date): Base {
   return { id, at: now.toISOString(), localDate: localDateOf(now) };
 }
 
-export function takeDose(med: Med, events: MedEvent[], now: Date, id: string): Result<TakeEvent> {
+const validHalves = (h: number) => Number.isInteger(h) && h >= 1 && h <= MAX_HALVES;
+
+// Record a dose. `halves` defaults to today's amount; any amount is allowed.
+// If it is a second dose for this time, or above her usual daily amount, the
+// first call returns needsConfirm (with what was already taken); calling again
+// with confirmed: true records it, marked as extra.
+export function takeDose(
+  med: Med,
+  events: MedEvent[],
+  now: Date,
+  id: string,
+  opts: { halves?: number; confirmed?: boolean } = {},
+): Result<TakeEvent> {
   const s = todayStatus(med, events, now);
-  if (!s.canTake) return { ok: false, reason: s.blockReason ?? 'blocked' };
+  const halves = opts.halves ?? s.dayHalves;
+  if (!validHalves(halves)) return { ok: false, reason: 'badNumber' };
+  const caution = cautionFor(med, s.takes, s.scheduled, s.currentSlot, halves);
+  if (caution && !opts.confirmed) return { ok: false, reason: 'needsConfirm', caution, takes: s.takes };
   return {
     ok: true,
-    event: { ...base(id, now), kind: 'take', halves: s.dayHalves, slot: s.currentSlot, scheduled: s.scheduled },
+    event: {
+      ...base(id, now),
+      kind: 'take',
+      halves,
+      slot: s.currentSlot,
+      scheduled: s.scheduled,
+      extra: caution !== null,
+    },
   };
 }
 
-// Switch today between 1 and 1½. Only before today's dose is recorded
-// (to change it afterwards, undo the dose first).
+// Set today's amount (per dose), e.g. the one-tap 1 / 1½ switch, or any amount
+// her physician tells her. Affects doses recorded after it, and the supply date.
 export function chooseDayAmount(med: Med, events: MedEvent[], now: Date, halves: number, id: string): Result<DayChoiceEvent> {
-  if (!med.halfStep) return { ok: false, reason: 'noHalfStep' };
-  if (halves !== 2 && halves !== 3) return { ok: false, reason: 'onlyOneOrOneAndAHalf' };
-  const s = todayStatus(med, events, now);
-  if (s.takes.length > 0) return { ok: false, reason: 'alreadyTaken' };
-  return { ok: true, event: { ...base(id, now), kind: 'dayChoice', date: s.date, halves } };
+  if (!validHalves(halves)) return { ok: false, reason: 'badNumber' };
+  return { ok: true, event: { ...base(id, now), kind: 'dayChoice', date: localDateOf(now), halves } };
 }
 
 export function refill(now: Date, wholes: number, id: string): Result<RefillEvent> {

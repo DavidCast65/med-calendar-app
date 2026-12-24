@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   EVERY_DAY, WEEKDAYS, WEEKENDS,
   addDays, chooseDayAmount, consume, daysBetween, fixCount, formatHalves, refill,
-  stockFrom, supplyLastsUntil, takeDose, todayStatus, undo, weekdayOf,
+  normalizeTimes, stockFrom, supplyLastsUntil, takeDose, todayStatus, undo, validateMed, weekdayOf,
   type Med, type MedEvent, type Result,
 } from './doses.ts';
 
@@ -76,55 +76,104 @@ test('status shows when a saved half is waiting', () => {
   assert.deepEqual(s.stock, { wholes: 8, savedHalves: 1 });
 });
 
-// ---------- never too much ----------
+// ---------- her choice: confirm, never refuse ----------
 
-test('only one dose per dose time: a second press is refused', () => {
+test('a second press for the same dose time asks to confirm, showing what was taken', () => {
   const d = withStock(10);
-  d.add(takeDose(capsuleA, d.events, at(MON, 8, 5), d.nextId()));
+  const first = d.add(takeDose(capsuleA, d.events, at(MON, 8, 5), d.nextId()));
+  assert.equal(first.extra, false);
   const again = takeDose(capsuleA, d.events, at(MON, 9), d.nextId());
-  assert.deepEqual(again, { ok: false, reason: 'alreadyTaken' });
-  assert.equal(takeDose(capsuleA, d.events, at(MON, 23, 30), d.nextId()).ok, false);
+  assert.equal(again.ok, false);
+  assert.ok(!again.ok && again.reason === 'needsConfirm' && 'caution' in again);
+  assert.equal(again.caution, 'alreadyTaken');
+  assert.equal(again.takes.length, 1);
+  assert.equal(again.takes[0].at, at(MON, 8, 5).toISOString()); // "already taken at 8:05"
 });
 
-test('never more than 1½ in a day for the half-capsule med', () => {
+test('after confirming, the second dose is recorded and marked extra', () => {
   const d = withStock(10);
-  d.add(chooseDayAmount(capsuleA, d.events, at(MON, 7), 3, d.nextId()));
-  const take = d.add(takeDose(capsuleA, d.events, at(MON, 8), d.nextId()));
-  assert.equal(take.halves, 3);
-  const s = todayStatus(capsuleA, d.events, at(MON, 10));
-  assert.equal(s.maxHalvesToday, 3);
-  assert.equal(s.halvesTakenToday, 3);
-  assert.equal(s.canTake, false);
-});
-
-test('the day can only be 1 or 1½, and only before the dose is taken', () => {
-  const d = withStock(10);
-  assert.equal(chooseDayAmount(capsuleA, d.events, at(MON, 7), 4, d.nextId()).ok, false); // 2 capsules
-  assert.equal(chooseDayAmount(capsuleA, d.events, at(MON, 7), 1, d.nextId()).ok, false); // ½ only
-  assert.equal(chooseDayAmount(nightlyB, d.events, at(MON, 7), 3, d.nextId()).ok, false); // not a half-step med
   d.add(takeDose(capsuleA, d.events, at(MON, 8), d.nextId()));
-  const late = chooseDayAmount(capsuleA, d.events, at(MON, 9), 3, d.nextId());
-  assert.deepEqual(late, { ok: false, reason: 'alreadyTaken' }); // can't top up with an extra half
+  const extra = d.add(takeDose(capsuleA, d.events, at(MON, 9), d.nextId(), { confirmed: true }));
+  assert.equal(extra.extra, true);
+  assert.equal(stockFrom(d.events).wholes, 8);
 });
 
-test('switching to 1½ shows the new amount before taking', () => {
+test('her usual 1 or 1½ never needs confirming', () => {
+  for (const halves of [2, 3]) {
+    const d = withStock(10);
+    d.add(chooseDayAmount(capsuleA, d.events, at(MON, 7), halves, d.nextId()));
+    const s = todayStatus(capsuleA, d.events, at(MON, 8));
+    assert.equal(s.caution, null);
+    const take = d.add(takeDose(capsuleA, d.events, at(MON, 8), d.nextId()));
+    assert.equal(take.halves, halves);
+    assert.equal(take.extra, false);
+  }
+});
+
+test('a physician-directed amount (2 capsules) is allowed after confirming', () => {
+  const d = withStock(10);
+  d.add(chooseDayAmount(capsuleA, d.events, at(MON, 7), 4, d.nextId()));
+  const s = todayStatus(capsuleA, d.events, at(MON, 8));
+  assert.equal(s.dayHalves, 4);
+  assert.equal(s.caution, 'aboveUsual');
+  const ask = takeDose(capsuleA, d.events, at(MON, 8), d.nextId());
+  assert.ok(!ask.ok && ask.reason === 'needsConfirm');
+  const take = d.add(takeDose(capsuleA, d.events, at(MON, 8), d.nextId(), { confirmed: true }));
+  assert.equal(take.halves, 4);
+  assert.equal(take.extra, true);
+  assert.equal(stockFrom(d.events).wholes, 8);
+});
+
+test('any amount can be recorded directly, e.g. an extra half later in the day', () => {
+  const d = withStock(10);
+  d.add(takeDose(capsuleA, d.events, at(MON, 8), d.nextId())); // 1
+  const half = d.add(takeDose(capsuleA, d.events, at(MON, 13), d.nextId(), { halves: 1, confirmed: true }));
+  assert.equal(half.halves, 1);
+  assert.deepEqual(stockFrom(d.events), { wholes: 8, savedHalves: 1 }); // opened one, half saved
+});
+
+test('if she changes her usual dose, it stops asking for confirmation', () => {
+  const d = withStock(10);
+  const newUsual: Med = { ...capsuleA, usualHalves: 4 };
+  const s = todayStatus(newUsual, d.events, at(MON, 8));
+  assert.equal(s.dayHalves, 4);
+  assert.equal(s.caution, null);
+});
+
+test('the day amount can be changed after a dose; earlier doses stay as recorded', () => {
+  const d = withStock(10);
+  const take = d.add(takeDose(capsuleA, d.events, at(MON, 8), d.nextId()));
+  d.add(chooseDayAmount(capsuleA, d.events, at(MON, 9), 3, d.nextId()));
+  assert.equal(todayStatus(capsuleA, d.events, at(MON, 9)).dayHalves, 3);
+  assert.equal(take.halves, 2);
+  assert.equal(stockFrom(d.events).wholes, 9);
+});
+
+test('switching to 1½ shows the new amount before taking, for that day only', () => {
   const d = withStock(10);
   assert.equal(todayStatus(capsuleA, d.events, at(MON, 7)).dayHalves, 2);
   d.add(chooseDayAmount(capsuleA, d.events, at(MON, 7), 3, d.nextId()));
   assert.equal(todayStatus(capsuleA, d.events, at(MON, 7)).dayHalves, 3);
-  d.add(chooseDayAmount(capsuleA, d.events, at(MON, 7, 1), 2, d.nextId()));
-  assert.equal(todayStatus(capsuleA, d.events, at(MON, 7, 2)).dayHalves, 2);
-  // the choice is for that day only
   assert.equal(todayStatus(capsuleA, d.events, at(TUE, 7)).dayHalves, 2);
 });
 
-// ---------- no make-up doses ----------
+test('typing slips are caught as data errors, not medical limits', () => {
+  const d = withStock(10);
+  assert.equal(chooseDayAmount(capsuleA, d.events, at(MON, 7), 0, 'x').ok, false);
+  assert.equal(chooseDayAmount(capsuleA, d.events, at(MON, 7), 2.5, 'x').ok, false);
+  assert.equal(chooseDayAmount(capsuleA, d.events, at(MON, 7), 500, 'x').ok, false);
+  assert.equal(takeDose(capsuleA, d.events, at(MON, 8), 'x', { halves: -1, confirmed: true }).ok, false);
+});
 
-test('a missed morning dose cannot be taken in the evening', () => {
+// ---------- no make-up doses suggested ----------
+
+test('a missed morning dose is not offered in the evening; recording one asks first', () => {
   const d = withStock(20);
   const evening = d.add(takeDose(twiceD, d.events, at(MON, 20), d.nextId()));
   assert.equal(evening.slot, 1);
-  assert.deepEqual(takeDose(twiceD, d.events, at(MON, 20, 30), d.nextId()), { ok: false, reason: 'alreadyTaken' });
+  assert.equal(evening.extra, false);
+  const more = takeDose(twiceD, d.events, at(MON, 20, 30), d.nextId());
+  assert.ok(!more.ok && more.reason === 'needsConfirm');
 });
 
 test('a dose a little early or late counts for the nearest dose time', () => {
@@ -136,30 +185,42 @@ test('a dose a little early or late counts for the nearest dose time', () => {
 
 test("yesterday's missed dose is not carried over to today", () => {
   const d = withStock(10);
-  // nothing taken Monday
   const s = todayStatus(capsuleA, d.events, at(TUE, 8));
   assert.equal(s.halvesTakenToday, 0);
-  assert.equal(s.maxHalvesToday, 3);
+  assert.equal(s.dayHalves, 2); // the normal amount, not a doubled one
   d.add(takeDose(capsuleA, d.events, at(TUE, 8), d.nextId()));
-  assert.equal(takeDose(capsuleA, d.events, at(TUE, 12), d.nextId()).ok, false);
+  const again = takeDose(capsuleA, d.events, at(TUE, 12), d.nextId());
+  assert.ok(!again.ok && again.reason === 'needsConfirm');
 });
 
-test('a dose on an unscheduled day can be recorded once, never twice', () => {
+test('a dose on an unscheduled day is recorded without prompting; a second asks first', () => {
   const d = withStock(10);
   const s = todayStatus(capsuleA, d.events, at(SAT, 10));
   assert.equal(s.scheduled, false);
-  assert.equal(s.canTake, true); // the app records what she did; it never prompts
+  assert.equal(s.caution, null);
   const take = d.add(takeDose(capsuleA, d.events, at(SAT, 10), d.nextId()));
   assert.equal(take.scheduled, false);
-  assert.equal(takeDose(capsuleA, d.events, at(SAT, 18), d.nextId()).ok, false);
+  const again = takeDose(capsuleA, d.events, at(SAT, 18), d.nextId());
+  assert.ok(!again.ok && again.reason === 'needsConfirm');
 });
 
 test('"today" follows the date on the phone when the dose was recorded (travel)', () => {
   const d = withStock(10);
-  // recorded at 23:30 local on Monday, which may already be Tuesday in UTC
   d.add(takeDose(capsuleA, d.events, at(MON, 23, 30), d.nextId()));
   assert.equal(d.events.at(-1)!.localDate, '2027-01-04');
   assert.equal(todayStatus(capsuleA, d.events, at(TUE, 8)).halvesTakenToday, 0);
+});
+
+// ---------- her settings ----------
+
+test('her settings are checked only for data mistakes', () => {
+  assert.deepEqual(validateMed(capsuleA), []);
+  assert.deepEqual(validateMed({ ...capsuleA, usualHalves: 6 }), []); // 3 capsules: her choice
+  assert.deepEqual(validateMed({ ...capsuleA, name: ' ' }), ['name']);
+  assert.deepEqual(validateMed({ ...capsuleA, times: ['25:00'] }), ['times']);
+  assert.deepEqual(validateMed({ ...capsuleA, times: ['08:00', '08:00'] }), ['times']);
+  assert.deepEqual(validateMed({ ...capsuleA, usualHalves: 0 }), ['usualHalves']);
+  assert.deepEqual(normalizeTimes(['21:00', '8:5']), ['08:05', '21:00']);
 });
 
 // ---------- undo, refill, fix my count ----------
@@ -170,7 +231,7 @@ test('undo puts the count back and allows the dose again', () => {
   assert.equal(stockFrom(d.events).wholes, 9);
   d.add(undo(d.events, take.id, at(MON, 8, 1), d.nextId()));
   assert.equal(stockFrom(d.events).wholes, 10);
-  assert.equal(todayStatus(capsuleA, d.events, at(MON, 8, 2)).canTake, true);
+  assert.equal(todayStatus(capsuleA, d.events, at(MON, 8, 2)).caution, null);
   assert.equal(undo(d.events, take.id, at(MON, 8, 3), d.nextId()).ok, false); // already undone
   assert.equal(undo(d.events, 'nope', at(MON, 8, 3), d.nextId()).ok, false);
 });
