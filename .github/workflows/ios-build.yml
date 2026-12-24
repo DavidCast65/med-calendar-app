@@ -1,0 +1,138 @@
+# Builds the iPhone app on GitHub's free macOS machines (public repo).
+# Produces:
+#   - an UNSIGNED .ipa, to be signed and installed with Sideloadly or SideStore
+#   - screenshots from the iPhone Simulator (Spanish, English, and after a reinstall)
+name: iOS build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUNDLE_ID: io.github.davidcast65.medcalendar
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck
+
+  ios:
+    needs: checks
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+
+      - name: Select newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+
+      - name: Generate the native iOS project
+        env:
+          CI: "1"
+          EXPO_NO_GIT_STATUS: "1"
+        run: npx expo prebuild --platform ios
+
+      - name: Find project and scheme
+        working-directory: ios
+        run: |
+          if ls -d *.xcworkspace >/dev/null 2>&1; then
+            echo "CONTAINER_FLAG=-workspace" >> "$GITHUB_ENV"
+            echo "CONTAINER=$(ls -d *.xcworkspace | head -1)" >> "$GITHUB_ENV"
+          else
+            echo "CONTAINER_FLAG=-project" >> "$GITHUB_ENV"
+            echo "CONTAINER=$(ls -d *.xcodeproj | head -1)" >> "$GITHUB_ENV"
+          fi
+          ls
+          echo "SCHEME=MedCalendar" >> "$GITHUB_ENV"
+
+      - name: Build for iPhone (unsigned)
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild "$CONTAINER_FLAG" "$CONTAINER" -scheme "$SCHEME" \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build-device \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build > ../device-build.log 2>&1 || { tail -150 ../device-build.log; exit 1; }
+          tail -5 ../device-build.log
+
+      - name: Package the .ipa
+        run: |
+          APP=$(ls -d ios/build-device/Build/Products/Release-iphoneos/*.app | head -1)
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          (cd out && zip -qry MedCalendar-unsigned.ipa Payload && rm -rf Payload)
+          ls -lh out
+
+      - name: Build for the iPhone Simulator
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild "$CONTAINER_FLAG" "$CONTAINER" -scheme "$SCHEME" \
+            -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build-sim CODE_SIGNING_ALLOWED=NO \
+            build > ../sim-build.log 2>&1 || { tail -150 ../sim-build.log; exit 1; }
+          tail -5 ../sim-build.log
+
+      - name: Run in the Simulator and take screenshots
+        run: |
+          SIMAPP=$(ls -d ios/build-sim/Build/Products/Release-iphonesimulator/*.app | head -1)
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devs = [d for rt, ds in json.load(sys.stdin)["devices"].items() if "iOS" in rt for d in ds]
+          iphones = [d for d in devs if d["name"].startswith("iPhone")]
+          print(iphones[-1]["udid"])')
+          echo "Simulator: $UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$SIMAPP"
+
+          shot() { sleep "$2"; xcrun simctl io "$UDID" screenshot "out/$1.png"; xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true; }
+
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" -AppleLanguages "(es)" -AppleLocale es_MX
+          shot 1-first-open-spanish 25
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" -AppleLanguages "(en)" -AppleLocale en_US
+          shot 2-second-open-english 15
+          # Re-install over the top, like a weekly refresh: the open count should keep going up.
+          xcrun simctl install "$UDID" "$SIMAPP"
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" -AppleLanguages "(es)" -AppleLocale es_MX
+          shot 3-after-reinstall-spanish 15
+          ls -lh out
+
+      - name: Upload build results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-build-${{ github.run_number }}
+          path: |
+            out/
+            device-build.log
+            sim-build.log
+          retention-days: 14
