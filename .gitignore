@@ -23,3 +23,16 @@ backups/
 *.backup.json
 *.png.local
 .DS_Store
+
+# From the Expo template
+web-build/
+expo-env.d.ts
+.kotlin/
+*.orig.*
+*.jks
+*.key
+.metro-health-check*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.tsbuildinfo
