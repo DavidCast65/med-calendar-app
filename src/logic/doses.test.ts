@@ -340,3 +340,64 @@ test('a very large supply is reported as lasting beyond two years', () => {
   const d = withStock(1000);
   assert.equal(supplyLastsUntil(weekendC, d.events, at(MON, 7)).beyondHorizon, true);
 });
+
+// ---------- "I took it earlier" (David's decision, 2026-12-24) ----------
+
+test('a normal tap is taken "now"', () => {
+  const d = withStock(10);
+  const e = d.add(takeDose(nightlyB, d.events, at(MON, 21, 5), d.nextId()));
+  assert.equal(e.takenAt, e.at);
+});
+
+test('took it earlier: counts for the dose time she took it, not when she tapped', () => {
+  const d = withStock(10);
+  // Took the morning dose at 8:05 but only remembered to tap at 15:00
+  const e = d.add(takeDose(twiceD, d.events, at(MON, 15), d.nextId(), { takenAt: at(MON, 8, 5) }));
+  assert.equal(e.slot, 0);
+  assert.equal(e.extra, false);
+  assert.equal(new Date(e.takenAt).getHours(), 8);
+  // The evening dose then goes through without a question
+  const ev = d.add(takeDose(twiceD, d.events, at(MON, 20), d.nextId()));
+  assert.equal(ev.slot, 1);
+  assert.equal(ev.extra, false);
+});
+
+test('took it earlier, for a dose time already recorded: asks first, showing it', () => {
+  const d = withStock(10);
+  d.add(takeDose(twiceD, d.events, at(MON, 8), d.nextId()));
+  const r = takeDose(twiceD, d.events, at(MON, 15), d.nextId(), { takenAt: at(MON, 9) });
+  assert.equal(!r.ok && r.reason, 'needsConfirm');
+  assert.equal(!r.ok && 'takes' in r && r.takes.length, 1);
+});
+
+test('took it earlier, last night: goes to yesterday, so tonight is not blocked', () => {
+  const d = withStock(10);
+  // Took the nightly tablet at 23:30 Monday, tapped at 00:20 Tuesday
+  const e = d.add(takeDose(nightlyB, d.events, at(TUE, 0, 20), d.nextId(), { takenAt: at(MON, 23, 30) }));
+  assert.equal(e.localDate, '2027-01-04');
+  assert.equal(todayStatus(nightlyB, d.events, at(TUE, 21)).takes.length, 0);
+  assert.equal(takeDose(nightlyB, d.events, at(TUE, 21), d.nextId()).ok, true);
+});
+
+test('took it earlier uses that day\'s amount, and the pills come off the count', () => {
+  const d = withStock(10);
+  d.add(chooseDayAmount(capsuleA, d.events, at(MON, 7), 3, d.nextId()));
+  const e = d.add(takeDose(capsuleA, d.events, at(MON, 13), d.nextId(), { takenAt: at(MON, 8) }));
+  assert.equal(e.halves, 3);
+  assert.deepEqual(stockFrom(d.events), { wholes: 8, savedHalves: 1 });
+});
+
+test('a time in the future is a typing slip, not recorded', () => {
+  const d = withStock(10);
+  const r = takeDose(twiceD, d.events, at(MON, 8), d.nextId(), { takenAt: at(MON, 20) });
+  assert.equal(!r.ok && r.reason, 'futureTime');
+});
+
+test('"lasts until" assumes her set cadence; changing one day changes only that day', () => {
+  const d = withStock(10);
+  d.add(chooseDayAmount(capsuleA, d.events, at(MON, 7), 3, d.nextId())); // 1½ on Monday only
+  const s = supplyLastsUntil(capsuleA, d.events, at(MON, 7));
+  // Monday 1½ (8 + saved half), then 1 a weekday: Tue..Fri = 4, Mon..Thu next week = 4 → Thu 14
+  assert.equal(s.lastDay, '2027-01-14');
+  assert.equal(todayStatus(capsuleA, d.events, at(TUE, 7)).dayHalves, 2);
+});

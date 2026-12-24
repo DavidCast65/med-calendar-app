@@ -8,7 +8,9 @@
 //  - Every action is a diary entry; undo crosses an entry out, nothing is lost.
 //
 // Amounts are counted in HALVES (2 = 1 capsule, 3 = 1½) so there are no rounding errors.
-// Dates are local calendar days "YYYY-MM-DD", taken from the phone's clock when recorded.
+// Dates are local calendar days "YYYY-MM-DD" from the phone's clock. A day ends at midnight
+// (David's decision, 2026-12-24). A dose belongs to the day and time it was TAKEN, which is
+// "now" for a normal tap, or the time she gives with "I took it earlier".
 
 export type Weekday = 0 | 1 | 2 | 3 | 4 | 5 | 6; // 0 = Sunday, like Date.getDay()
 export const WEEKDAYS: Weekday[] = [1, 2, 3, 4, 5];
@@ -53,7 +55,9 @@ export function normalizeTimes(times: string[]): string[] {
 export type Stock = { wholes: number; savedHalves: number };
 
 type Base = { id: string; at: string; localDate: string };
-export type TakeEvent = Base & { kind: 'take'; halves: number; slot: number; scheduled: boolean; extra: boolean };
+// `at` is when the entry was made; `takenAt` is when she took it (the same unless she
+// used "I took it earlier"); `localDate` is the day it was taken.
+export type TakeEvent = Base & { kind: 'take'; takenAt: string; halves: number; slot: number; scheduled: boolean; extra: boolean };
 export type DayChoiceEvent = Base & { kind: 'dayChoice'; date: string; halves: number };
 export type RefillEvent = Base & { kind: 'refill'; wholes: number };
 export type SetCountEvent = Base & { kind: 'setCount'; wholes: number; savedHalves: number };
@@ -175,7 +179,7 @@ export type TodayStatus = {
   date: string;
   scheduled: boolean;
   dayHalves: number; // amount set for today, per dose
-  takes: TakeEvent[]; // what was already taken today (for "already taken at…")
+  takes: TakeEvent[]; // what was already taken today (show takenAt for "already taken at…")
   halvesTakenToday: number;
   usualMaxToday: number;
   currentSlot: number;
@@ -229,18 +233,23 @@ function base(id: string, now: Date): Base {
 
 const validHalves = (h: number) => Number.isInteger(h) && h >= 1 && h <= MAX_HALVES;
 
-// Record a dose. `halves` defaults to today's amount; any amount is allowed.
-// If it is a second dose for this time, or above her usual daily amount, the
-// first call returns needsConfirm (with what was already taken); calling again
-// with confirmed: true records it, marked as extra.
+// Record a dose. `halves` defaults to that day's amount (her set cadence, unless she
+// changed the day); any amount is allowed. `takenAt` records a dose she took earlier
+// ("I took it earlier"): it counts for the day and dose time she took it, not when she
+// tapped. If it is a second dose for that time, or above her usual daily amount, the
+// first call returns needsConfirm (with what was already taken that day); calling
+// again with confirmed: true records it, marked as extra.
 export function takeDose(
   med: Med,
   events: MedEvent[],
   now: Date,
   id: string,
-  opts: { halves?: number; confirmed?: boolean } = {},
+  opts: { halves?: number; confirmed?: boolean; takenAt?: Date } = {},
 ): Result<TakeEvent> {
-  const s = todayStatus(med, events, now);
+  const when = opts.takenAt ?? now;
+  if (Number.isNaN(when.getTime())) return { ok: false, reason: 'badTime' };
+  if (when.getTime() > now.getTime() + 60_000) return { ok: false, reason: 'futureTime' };
+  const s = todayStatus(med, events, when);
   const halves = opts.halves ?? s.dayHalves;
   if (!validHalves(halves)) return { ok: false, reason: 'badNumber' };
   const caution = cautionFor(med, s.takes, s.scheduled, s.currentSlot, halves);
@@ -249,7 +258,9 @@ export function takeDose(
     ok: true,
     event: {
       ...base(id, now),
+      localDate: s.date,
       kind: 'take',
+      takenAt: when.toISOString(),
       halves,
       slot: s.currentSlot,
       scheduled: s.scheduled,
