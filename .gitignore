@@ -1,0 +1,25 @@
+# Dependencies and build output
+node_modules/
+.expo/
+dist/
+build/
+ios/
+android/
+*.ipa
+*.apk
+
+# Secrets: never commit
+.env
+.env.*
+*.pem
+*.p12
+*.p8
+*.mobileprovision
+google-services.json
+GoogleService-Info.plist
+
+# Personal data and exports: never commit
+backups/
+*.backup.json
+*.png.local
+.DS_Store
