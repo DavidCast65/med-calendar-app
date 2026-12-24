@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { KeyboardAvoidingView, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { formatHalves, type TakeEvent } from '../logic/doses';
 import { formatTime, type Strings } from '../i18n';
@@ -88,6 +88,7 @@ export function TakeSheet(props: {
   now: Date;
   askTime: boolean;
   initialHalves: number;
+  amountAt?: (when: Date) => number; // her planned amount at that time (0 = none)
   step: number;
   onSave: (takenAt: Date, halves: number) => string | null; // returns an error message, or null
   onCancel: () => void;
@@ -96,6 +97,7 @@ export function TakeSheet(props: {
   const [yesterday, setYesterday] = useState(false);
   const [minutes, setMinutes] = useState(() => Math.floor((now.getHours() * 60 + now.getMinutes()) / 5) * 5);
   const [halves, setHalves] = useState(Math.max(1, props.initialHalves));
+  const [amountTouched, setAmountTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const when = () => {
@@ -104,6 +106,13 @@ export function TakeSheet(props: {
     return d;
   };
   const shift = (delta: number) => setMinutes((m) => (m + delta + 1440) % 1440);
+
+  // Until she changes the amount herself, it follows the dose time she picks.
+  useEffect(() => {
+    if (!props.askTime || amountTouched || !props.amountAt) return;
+    const planned = props.amountAt(when());
+    if (planned > 0) setHalves(planned);
+  }, [minutes, yesterday]); // eslint-disable-line react-hooks/exhaustive-deps
   const shown = `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
 
   return (
@@ -141,8 +150,14 @@ export function TakeSheet(props: {
             <Text style={styles.value}>{formatHalves(halves)}</Text>
           </View>
         }
-        onLess={() => setHalves((h) => Math.max(props.step, h - props.step))}
-        onMore={() => setHalves((h) => Math.min(100, h + props.step))}
+        onLess={() => {
+          setAmountTouched(true);
+          setHalves((h) => Math.max(props.step, h - props.step));
+        }}
+        onMore={() => {
+          setAmountTouched(true);
+          setHalves((h) => Math.min(100, h + props.step));
+        }}
       />
       {error ? <Text style={styles.error}>{error}</Text> : null}
       <View style={styles.buttons}>

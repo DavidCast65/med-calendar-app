@@ -232,6 +232,7 @@ export default function App() {
           now={now}
           askTime={sheet.askTime}
           initialHalves={todayStatus(sheetMed, eventsOf(sheetMed.id), now).nextHalves || (sheetMed.doses[0]?.halves ?? 2)}
+          amountAt={(when) => todayStatus(sheetMed, eventsOf(sheetMed.id), when).nextHalves}
           step={sheetMed.halfStep ? 1 : 2}
           onSave={(takenAt, halves) => doTake(sheetMed, { takenAt: sheet.askTime ? takenAt : undefined, halves })}
           onCancel={() => setSheet(null)}
