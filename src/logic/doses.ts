@@ -259,7 +259,7 @@ function simulate(c: Ctx, now: Date, toDate: string): Sim {
     let short = false;
     let refill = false;
     for (const item of items) {
-      if (stockNow === null && item.t > nowMs) stockNow = stock;
+      if (stockNow === null && item.order === 2 && item.t > nowMs) stockNow = stock; // entries she made are never "later"
       const r = item.apply(stock);
       stock = r.stock;
       if (r.short) {

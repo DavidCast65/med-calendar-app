@@ -68,7 +68,7 @@ export function Calendar({ year, month, days, lastDay, s, isCurrentMonth, onPrev
 
 function Cell({ d, last, onPress }: { d: DayView; last: boolean; onPress: () => void }) {
   const dayNum = Number(d.date.slice(8));
-  const hasDoses = d.totalHalves > 0;
+  const hasDoses = d.tracked && d.totalHalves > 0; // nothing before counting started
   const done = d.isPast || (d.isToday && d.slots.length > 0 && d.slots.every((x) => x.passed));
   const changed = d.slots.some((x) => x.changed) || d.extras.length > 0;
   const runsOut = d.short && !d.isPast && !d.isToday;
@@ -92,7 +92,9 @@ function Cell({ d, last, onPress }: { d: DayView; last: boolean; onPress: () => 
         {changed ? <View style={styles.dot} /> : null}
       </View>
       <View style={styles.cellIcons}>{hasDoses ? <Capsules halves={d.totalHalves} scale={0.55} outline={!done} /> : null}</View>
-      <Text style={[styles.left, runsOut && styles.leftOut]}>{showLeft ? formatHalves(d.leftAfter!) : ' '}</Text>
+      <Text style={[styles.left, runsOut && styles.leftOut]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
+        {showLeft ? formatHalves(d.leftAfter!) : ' '}
+      </Text>
     </Pressable>
   );
 }
@@ -132,7 +134,7 @@ const styles = StyleSheet.create({
   dayNum: { fontSize: 14, color: color.soft, fontWeight: '600' },
   dayNumToday: { color: color.text, fontWeight: '800' },
   cellIcons: { alignItems: 'center', minHeight: 18 },
-  left: { fontSize: 17, fontWeight: '800', color: color.text, textAlign: 'center' },
+  left: { fontSize: 16, fontWeight: '800', color: color.text, textAlign: 'center' },
   leftOut: { color: color.soft },
   dot: { width: 9, height: 9, borderRadius: 5, backgroundColor: color.capsuleB, borderWidth: 1, borderColor: '#222' },
   legend: { paddingTop: 6, paddingHorizontal: 4, gap: 6 },

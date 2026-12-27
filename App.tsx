@@ -12,7 +12,7 @@ import { demoData, scene as loadScene } from './src/demo';
 import { signatureExpiry } from './src/signature';
 import { daysLeft } from './src/provision';
 import { Calendar } from './src/ui/Calendar';
-import { TodayCard } from './src/ui/TodayCard';
+import { SupplyCard, TodayCard } from './src/ui/TodayCard';
 import { DaySheet, type DayChanges } from './src/ui/DaySheet';
 import { ConfirmSheet, FixSheet, RefillSheet } from './src/ui/Sheets';
 import { color, size } from './src/ui/theme';
@@ -28,6 +28,7 @@ type Toast = { text: string; undo?: () => void } | null;
 
 // Screenshot scenes are only reachable from the simulator's launch arguments.
 const sceneName = Platform.OS === 'ios' ? (Settings.get('demoScene') as string | undefined) : undefined;
+const sceneScroll = Platform.OS === 'ios' ? Number(Settings.get('demoScroll') ?? 0) || 0 : 0;
 
 export default function App() {
   const startScene = useMemo(() => (sceneName ? loadScene(sceneName, deviceLanguage()) : null), []);
@@ -51,6 +52,7 @@ export default function App() {
     loadData().then(async (saved) => {
       const d = saved ?? demoData(deviceLanguage(), new Date());
       if (!saved) await saveData(d);
+      setNow(new Date());
       setData(d);
     });
   }, [startScene]);
@@ -201,7 +203,7 @@ export default function App() {
 
   return (
     <View style={styles.screen}>
-      <ScrollView contentContainerStyle={styles.content}>
+      <ScrollView contentContainerStyle={styles.content} contentOffset={{ x: 0, y: startScene ? sceneScroll : 0 }}>
         <View style={styles.header}>
           <Text style={styles.date} accessibilityRole="header">{formatToday(now, lang)}</Text>
           <Pressable accessibilityRole="button" onPress={switchLanguage} style={({ pressed }) => [styles.lang, pressed && styles.pressed]}>
@@ -211,7 +213,7 @@ export default function App() {
         {data.demo ? <Text style={styles.demo}>{s.demoNote}</Text> : null}
 
         {data.meds.length > 1 ? (
-          <View style={styles.tabs}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabs}>
             {data.meds.map((m) => {
               const on = m.id === med?.id;
               return (
@@ -226,12 +228,12 @@ export default function App() {
                 </Pressable>
               );
             })}
-          </View>
+          </ScrollView>
         ) : null}
 
         {med && info ? (
           <>
-            <TodayCard info={info} lang={lang} s={s} onChange={() => setSheet({ kind: 'day', date: localDateOf(now) })} />
+            <TodayCard info={info} s={s} onChange={() => setSheet({ kind: 'day', date: localDateOf(now) })} />
             <Calendar
               year={view.year}
               month={view.month}
@@ -244,6 +246,7 @@ export default function App() {
               onThisMonth={() => setView({ year: now.getFullYear(), month: now.getMonth() + 1 })}
               onPickDay={(date) => setSheet({ kind: 'day', date })}
             />
+            <SupplyCard info={info} lang={lang} s={s} />
             <View style={styles.actions}>
               <Big label={s.refill} onPress={() => setSheet({ kind: 'refill' })} />
               <Big label={s.fixCount} onPress={() => setSheet({ kind: 'fix' })} />
@@ -340,7 +343,7 @@ const styles = StyleSheet.create({
   },
   langText: { fontSize: size.small, fontWeight: '700', color: color.primary },
   demo: { fontSize: size.small, color: color.soft, paddingHorizontal: 4 },
-  tabs: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  tabs: { flexDirection: 'row', gap: 8, paddingRight: 12 },
   tab: {
     minHeight: size.touchSmall, paddingHorizontal: 16, borderRadius: 26, borderWidth: 2, borderColor: color.primary,
     alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF',

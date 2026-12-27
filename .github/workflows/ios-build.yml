@@ -136,6 +136,11 @@ jobs:
             en -demoScene "$scene"
             shot "en-$scene" 10
           done
+          # The calendar itself, scrolled into view.
+          for scene in calendar split low; do
+            es -demoScene "$scene" -demoScroll 330
+            shot "es-$scene-grid" 10
+          done
           ls -lh out
 
       - name: Upload build results

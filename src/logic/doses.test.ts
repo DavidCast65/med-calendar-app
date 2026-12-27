@@ -325,3 +325,10 @@ test('lasts until: empty, last one today, beyond two years, no schedule', () => 
   assert.equal(supplyLastsUntil(weekendC, big.events, at(MON, 7)).beyondHorizon, true);
   assert.equal(supplyLastsUntil({ ...oneA, days: [] }, big.events, at(MON, 7)).noSchedule, true);
 });
+
+test('a count entered a moment "after" the screen\'s clock still counts (first open)', () => {
+  const d = diary();
+  d.add(fixCount(new Date(2027, 0, 10, 9, 0, 5), 30, 0, d.nextId())); // Sunday, 5 seconds later
+  assert.deepEqual(stockNow(oneA, d.events, new Date(2027, 0, 10, 9, 0, 0)), { wholes: 30, savedHalves: 0 });
+  assert.equal(todayInfo(oneA, d.events, new Date(2027, 0, 10, 9, 0, 0)).supply.empty, false);
+});

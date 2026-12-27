@@ -6,8 +6,8 @@ import { color, size } from './theme';
 
 // Today at a glance. Doses count as scheduled (no tap needed); she only changes the
 // day if she took something different.
-export function TodayCard({ info, lang, s, onChange }: { info: TodayInfo; lang: Lang; s: Strings; onChange: () => void }) {
-  const { day, supply } = info;
+export function TodayCard({ info, s, onChange }: { info: TodayInfo; s: Strings; onChange: () => void }) {
+  const { day } = info;
   return (
     <View style={styles.card}>
       {day.scheduled || day.extras.length ? (
@@ -37,8 +37,15 @@ export function TodayCard({ info, lang, s, onChange }: { info: TodayInfo; lang: 
       <Pressable accessibilityRole="button" onPress={onChange} style={({ pressed }) => [styles.change, pressed && styles.pressed]}>
         <Text style={styles.changeText}>{s.changeToday}</Text>
       </Pressable>
+    </View>
+  );
+}
 
-      <View style={[styles.supply, supply.low && info.counting && styles.supplyLow]}>
+// Pills left and how long they last.
+export function SupplyCard({ info, lang, s }: { info: TodayInfo; lang: Lang; s: Strings }) {
+  const { supply } = info;
+  return (
+    <View style={[styles.supplyCard, supply.low && info.counting && styles.supplyLow]}>
         {!info.counting ? (
           <Text style={styles.supplyText}>{s.noCount}</Text>
         ) : (
@@ -58,13 +65,14 @@ export function TodayCard({ info, lang, s, onChange }: { info: TodayInfo; lang: 
             ) : null}
           </>
         )}
-      </View>
+
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  card: { borderWidth: 2, borderColor: color.line, borderRadius: 20, padding: 16, gap: 12, backgroundColor: color.card },
+  card: { borderWidth: 2, borderColor: color.line, borderRadius: 20, padding: 14, gap: 10, backgroundColor: color.card },
+  supplyCard: { borderWidth: 2, borderColor: color.line, borderRadius: 20, padding: 14, gap: 2, backgroundColor: '#F7F7F7' },
   doses: { gap: 10 },
   doseRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   icon: { width: 70, alignItems: 'flex-start' },
@@ -72,7 +80,7 @@ const styles = StyleSheet.create({
   doseMain: { fontSize: size.big, fontWeight: '700', color: color.text },
   doseSub: { fontSize: size.small, color: color.soft },
   change: {
-    minHeight: size.touch, borderRadius: 16, borderWidth: 2, borderColor: color.primary,
+    minHeight: size.touchSmall, borderRadius: 16, borderWidth: 2, borderColor: color.primary,
     alignItems: 'center', justifyContent: 'center',
   },
   changeText: { fontSize: size.button, fontWeight: '700', color: color.primary },
