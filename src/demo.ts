@@ -1,11 +1,7 @@
 // Made-up example medicines, shown until her real ones are set up.
 // Also "scenes": fixed moments used only to take screenshots in the simulator.
 // Scenes live in memory and are never saved.
-import {
-  EVERY_DAY, WEEKDAYS,
-  chooseDayAmount, fixCount, takeDose,
-  type Med, type MedEvent, type Result,
-} from './logic/doses';
+import { EVERY_DAY, WEEKDAYS, fixCount, setDayAmount, type Med, type MedEvent, type Result } from './logic/doses';
 import type { AppData } from './store';
 import type { Lang } from './i18n';
 
@@ -22,66 +18,63 @@ export function demoMeds(lang: Lang): Med[] {
   ];
 }
 
-function startEvents(now: Date): Record<string, MedEvent[]> {
-  const set = (id: string, wholes: number, halves: number): MedEvent[] => {
-    const r = fixCount(now, wholes, halves, `${id}-start`);
-    return r.ok ? [r.event] : [];
-  };
-  return { 'demo-a': set('demo-a', 20, 0), 'demo-b': set('demo-b', 9, 1), 'demo-c': set('demo-c', 4, 0) };
-}
+const one = (r: Result<MedEvent>): MedEvent[] => (r.ok ? [r.event] : []);
 
+// First open on a real phone: counting starts now.
 export function demoData(lang: Lang, now: Date): AppData {
-  return { version: 1, meds: demoMeds(lang), events: startEvents(now), lang, demo: true };
+  return {
+    version: 1,
+    meds: demoMeds(lang),
+    events: {
+      'demo-a': one(fixCount(now, 30, 0, 'demo-a-start')),
+      'demo-b': one(fixCount(now, 20, 1, 'demo-b-start')),
+      'demo-c': one(fixCount(now, 7, 0, 'demo-c-start')),
+    },
+    lang,
+    demo: true,
+  };
 }
 
-export type SceneUi =
-  | { open: 'none' }
-  | { open: 'confirmAgain'; medId: string }
-  | { open: 'earlier'; medId: string }
-  | { open: 'toast'; text: 'took' | 'day'; medId: string };
+export type SceneUi = { open: 'none' } | { open: 'day'; date: string } | { open: 'raise'; date: string; halves: number };
+export type Scene = { data: AppData; now: Date; selected: string; ui: SceneUi };
 
-export type Scene = { data: AppData; now: Date; ui: SceneUi };
+// January 2027, local time.
+const jan = (day: number, h: number, m = 0) => new Date(2027, 0, day, h, m);
 
-// A Monday in January 2027, local time.
-const at = (h: number, m = 0) => new Date(2027, 0, 4, h, m);
+function sceneData(lang: Lang): AppData {
+  const meds = demoMeds(lang);
+  const a = meds[0];
+  const eventsA: MedEvent[] = one(fixCount(jan(4, 7), 30, 0, 'a-start'));
+  // She took 1 instead of 1½ on Tuesday the 12th and fixed it on the calendar.
+  eventsA.push(...one(setDayAmount(a, eventsA, jan(12, 20), '2027-01-12', 0, 2, 'a-fix12')));
+  return {
+    version: 1,
+    meds,
+    events: {
+      'demo-a': eventsA,
+      'demo-b': one(fixCount(jan(11, 7), 20, 1, 'b-start')),
+      'demo-c': one(fixCount(jan(11, 7), 7, 0, 'c-start')),
+    },
+    lang,
+    demo: true,
+  };
+}
 
 export function scene(name: string, lang: Lang): Scene | null {
-  const data = demoData(lang, at(0, 1));
-  const ev = data.events;
-  const med = (id: string) => data.meds.find((m) => m.id === id)!;
-  const push = (id: string, r: Result<MedEvent>) => {
-    if (r.ok) ev[id] = [...ev[id], r.event];
-  };
-  const first = (id: string) => {
-    data.meds = [med(id), ...data.meds.filter((m) => m.id !== id)];
-  };
-  const take = (id: string, h: number, m: number) => push(id, takeDose(med(id), ev[id], at(h, m), `${id}-t${h}${m}`));
-
+  const data = sceneData(lang);
   switch (name) {
-    case 'start':
-      return { data, now: at(8, 10), ui: { open: 'none' } };
-    case 'taken':
-      take('demo-a', 8, 5);
-      return { data, now: at(8, 6), ui: { open: 'toast', text: 'took', medId: 'demo-a' } };
-    case 'again':
-      take('demo-a', 8, 5);
-      return { data, now: at(8, 40), ui: { open: 'confirmAgain', medId: 'demo-a' } };
-    case 'lower':
-      push('demo-a', chooseDayAmount(med('demo-a'), ev['demo-a'], at(7, 50), 0, 2, 'demo-a-c1'));
-      return { data, now: at(7, 50), ui: { open: 'toast', text: 'day', medId: 'demo-a' } };
-    case 'afternoon': // the 1 + ½ capsule first
-      take('demo-a', 8, 5);
-      take('demo-b', 8, 2);
-      first('demo-b');
-      return { data, now: at(13, 10), ui: { open: 'none' } };
-    case 'earlier':
-      take('demo-a', 8, 5);
-      first('demo-b');
-      return { data, now: at(15, 0), ui: { open: 'earlier', medId: 'demo-b' } };
-    case 'low': // the nightly tablet, 4 left
-      take('demo-a', 8, 5);
-      first('demo-c');
-      return { data, now: at(20, 50), ui: { open: 'none' } };
+    case 'calendar':
+      return { data, now: jan(14, 9), selected: 'demo-a', ui: { open: 'none' } };
+    case 'day': // a past day she changed
+      return { data, now: jan(14, 9), selected: 'demo-a', ui: { open: 'day', date: '2027-01-12' } };
+    case 'future': // planning a day ahead
+      return { data, now: jan(14, 9), selected: 'demo-a', ui: { open: 'day', date: '2027-01-20' } };
+    case 'raise': // raising today above her usual: asks first
+      return { data, now: jan(14, 9), selected: 'demo-a', ui: { open: 'raise', date: '2027-01-14', halves: 4 } };
+    case 'split': // 1 + ½: the morning has counted, the half is still to come
+      return { data, now: jan(14, 10), selected: 'demo-b', ui: { open: 'none' } };
+    case 'low':
+      return { data, now: jan(14, 9), selected: 'demo-c', ui: { open: 'none' } };
     default:
       return null;
   }

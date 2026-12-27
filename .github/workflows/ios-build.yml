@@ -127,14 +127,19 @@ jobs:
           es
           shot 02-after-reinstall 15
 
-          # Fixed moments (a Monday in January 2027), made in memory, never saved.
-          for scene in start taken again lower afternoon earlier low; do
+          # Fixed moments (Thursday 14 January 2027), made in memory, never saved.
+          for scene in calendar day future raise split low; do
             es -demoScene "$scene"
             shot "es-$scene" 10
           done
-          for scene in start again earlier; do
+          for scene in calendar day; do
             en -demoScene "$scene"
             shot "en-$scene" 10
+          done
+          # The calendar itself, scrolled into view.
+          for scene in calendar split low; do
+            es -demoScene "$scene" -demoScroll 330
+            shot "es-$scene-grid" 10
           done
           ls -lh out
 
