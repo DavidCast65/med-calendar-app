@@ -2,26 +2,29 @@ import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, Settings, StyleSheet, Text, View } from 'react-native';
 import {
-  cadenceDayHalves, chooseDayAmount, fixCount, formatHalves, refill, supplyLastsUntil, takeDose, todayStatus, undo,
-  type Med, type MedEvent, type TakeEvent,
+  activeEvents, addExtra, cadenceDayHalves, dayView, fixCount, formatHalves, localDateOf, monthView, refill, scheduleOn,
+  setDayAmount, todayInfo, undo,
+  type DayView, type Med, type MedEvent,
 } from './src/logic/doses';
-import { deviceLanguage, formatDate, formatTime, t, type Lang } from './src/i18n';
+import { deviceLanguage, formatDate, formatDay, formatToday, t, type Lang } from './src/i18n';
 import { loadData, newId, saveData, type AppData } from './src/store';
-import { demoData, scene as loadScene, type SceneUi } from './src/demo';
+import { demoData, scene as loadScene } from './src/demo';
 import { signatureExpiry } from './src/signature';
 import { daysLeft } from './src/provision';
-import { MedCard } from './src/ui/MedCard';
-import { ConfirmSheet, FixSheet, RefillSheet, TakeSheet } from './src/ui/Sheets';
+import { Calendar } from './src/ui/Calendar';
+import { TodayCard } from './src/ui/TodayCard';
+import { DaySheet, type DayChanges } from './src/ui/DaySheet';
+import { ConfirmSheet, FixSheet, RefillSheet } from './src/ui/Sheets';
 import { color, size } from './src/ui/theme';
 
 type SheetState =
   | null
-  | { kind: 'confirm'; takes: TakeEvent[]; question: string; yes: string; onYes: () => void }
-  | { kind: 'take'; medId: string; askTime: boolean }
-  | { kind: 'refill'; medId: string }
-  | { kind: 'fix'; medId: string };
+  | { kind: 'day'; date: string }
+  | { kind: 'confirm'; facts: string[]; question: string; onYes: () => void }
+  | { kind: 'refill' }
+  | { kind: 'fix' };
 
-type Toast = { text: string; medId?: string; eventId?: string } | null;
+type Toast = { text: string; undo?: () => void } | null;
 
 // Screenshot scenes are only reachable from the simulator's launch arguments.
 const sceneName = Platform.OS === 'ios' ? (Settings.get('demoScene') as string | undefined) : undefined;
@@ -30,6 +33,8 @@ export default function App() {
   const startScene = useMemo(() => (sceneName ? loadScene(sceneName, deviceLanguage()) : null), []);
   const [data, setData] = useState<AppData | null>(startScene?.data ?? null);
   const [now, setNow] = useState<Date>(startScene?.now ?? new Date());
+  const [selected, setSelected] = useState<string | null>(startScene?.selected ?? null);
+  const [view, setView] = useState(() => ({ year: now.getFullYear(), month: now.getMonth() + 1 }));
   const [sheet, setSheet] = useState<SheetState>(null);
   const [toast, setToast] = useState<Toast>(null);
   const [expiry, setExpiry] = useState<Date | null | undefined>(undefined);
@@ -50,14 +55,13 @@ export default function App() {
     });
   }, [startScene]);
 
-  // Keep "now" current, so the right dose time is shown.
+  // Keep "now" current: doses count as their times pass.
   useEffect(() => {
     if (startScene) return;
     const timer = setInterval(() => setNow(new Date()), 30_000);
     return () => clearInterval(timer);
   }, [startScene]);
 
-  // Undo stays on screen for a while after every change.
   useEffect(() => {
     if (!toast || startScene) return;
     const timer = setTimeout(() => setToast(null), 20_000);
@@ -74,9 +78,9 @@ export default function App() {
   );
 
   const append = useCallback(
-    (medId: string, event: MedEvent) => {
+    (medId: string, evs: MedEvent[]) => {
       const d = dataRef.current!;
-      persist({ ...d, events: { ...d.events, [medId]: [...(d.events[medId] ?? []), event] } });
+      persist({ ...d, events: { ...d.events, [medId]: [...(d.events[medId] ?? []), ...evs] } });
     },
     [persist],
   );
@@ -84,85 +88,107 @@ export default function App() {
   const eventsOf = (medId: string) => dataRef.current?.events[medId] ?? [];
   const clock = () => (startScene ? now : new Date());
 
+  // Crossing out entries she just made (the undo button).
+  const undoIds = (medId: string, ids: string[]) => {
+    const evs: MedEvent[] = [];
+    for (const id of ids) {
+      const r = undo([...eventsOf(medId), ...evs], id, clock(), newId());
+      if (r.ok) evs.push(r.event);
+    }
+    append(medId, evs);
+    setToast({ text: s.undone });
+  };
+
+  const factsOf = (day: DayView): string[] => [
+    ...day.slots.filter((x) => x.halves > 0).map((x) => s.doseLine(x.time, formatHalves(x.halves))),
+    ...day.extras.map((e) => s.extraLine(formatHalves(e.halves))),
+  ];
+
   // ---------- actions ----------
 
-  const doTake = (med: Med, opts: { takenAt?: Date; halves?: number; confirmed?: boolean }): string | null => {
+  const saveDay = (med: Med, date: string, changes: DayChanges, confirmed = false) => {
     const at = clock();
-    const r = takeDose(med, eventsOf(med.id), at, newId(), opts);
-    if (r.ok) {
-      append(med.id, r.event);
-      setSheet(null);
-      setToast({ text: s.savedTook(formatHalves(r.event.halves), formatTime(new Date(r.event.takenAt))), medId: med.id, eventId: r.event.id });
-      return null;
+    const before = dayView(med, eventsOf(med.id), at, date);
+    const ev = [...eventsOf(med.id)];
+    const made: MedEvent[] = [];
+    const ask = (question: string) =>
+      setSheet({ kind: 'confirm', facts: factsOf(before), question, onYes: () => saveDay(med, date, changes, true) });
+    const newTotal =
+      before.slots.reduce((sum, x, i) => sum + (changes.slots.find((c) => c.slot === i)?.halves ?? x.halves), 0) +
+      before.extras.reduce((sum, e) => sum + e.halves, 0) +
+      changes.extraHalves;
+    const usual = formatHalves(cadenceDayHalves(scheduleOn(med, ev, date)));
+
+    for (const c of changes.slots) {
+      const r = setDayAmount(med, ev, at, date, c.slot, c.halves, newId(), { confirmed });
+      if (!r.ok) {
+        if (r.reason === 'needsConfirm') ask(s.askRaise(formatHalves(newTotal), usual));
+        return;
+      }
+      ev.push(r.event);
+      made.push(r.event);
     }
-    if (r.reason === 'needsConfirm' && 'caution' in r) {
-      const amt = formatHalves(opts.halves ?? todayStatus(med, eventsOf(med.id), opts.takenAt ?? at).nextHalves);
-      setSheet({
-        kind: 'confirm',
-        takes: r.takes,
-        question: r.caution === 'alreadyTaken' ? s.askAnother(amt) : s.askAbove(amt, formatHalves(cadenceDayHalves(med))),
-        yes: s.yesSave,
-        onYes: () => doTake(med, { ...opts, confirmed: true }),
-      });
-      return null;
+    if (changes.extraHalves > 0) {
+      const r = addExtra(med, ev, at, date, changes.extraHalves, newId(), { confirmed });
+      if (!r.ok) {
+        if (r.reason === 'needsConfirm' && 'caution' in r) ask(r.caution === 'alreadyTaken' ? s.askAnother : s.askRaise(formatHalves(newTotal), usual));
+        return;
+      }
+      made.push(r.event);
     }
-    if (r.reason === 'chooseAmount') {
-      setSheet({ kind: 'take', medId: med.id, askTime: false });
-      return null;
-    }
-    return r.reason === 'futureTime' ? s.futureTime : s.badNumber;
+    append(med.id, made);
+    setSheet(null);
+    const ids = made.map((e) => e.id);
+    setToast({ text: s.savedDay(formatDay(date, lang)), undo: () => undoIds(med.id, ids) });
   };
 
-  const doStep = (med: Med, slot: number, halves: number, confirmed = false) => {
-    const r = chooseDayAmount(med, eventsOf(med.id), clock(), slot, halves, newId(), { confirmed });
-    if (r.ok) {
-      append(med.id, r.event);
-      setSheet(null);
-      setToast({ text: s.savedDay(med.doses[slot].time, halves === 0 ? s.rowNone : formatHalves(halves)), medId: med.id, eventId: r.event.id });
-    } else if (r.reason === 'needsConfirm' && 'caution' in r) {
-      const st = todayStatus(med, eventsOf(med.id), clock());
-      const newTotal = st.planDayHalves - st.slots[slot].halves + halves;
-      setSheet({
-        kind: 'confirm',
-        takes: r.takes,
-        question: s.askRaise(formatHalves(newTotal), formatHalves(cadenceDayHalves(med))),
-        yes: s.yesChange,
-        onYes: () => doStep(med, slot, halves, true),
-      });
-    }
+  const removeExtra = (med: Med, id: string) => {
+    const r = undo(eventsOf(med.id), id, clock(), newId());
+    if (!r.ok) return;
+    const removed = eventsOf(med.id).find((e) => e.id === id);
+    append(med.id, [r.event]);
+    setToast({
+      text: s.undone,
+      undo: removed ? () => append(med.id, [{ ...removed, id: newId() }]) : undefined,
+    });
   };
 
-  const doUndo = () => {
-    if (!toast?.medId || !toast.eventId) return;
-    const r = undo(eventsOf(toast.medId), toast.eventId, clock(), newId());
-    if (r.ok) append(toast.medId, r.event);
-    setToast({ text: s.undone });
+  const backToSchedule = (med: Med, date: string) => {
+    const choices = activeEvents(eventsOf(med.id)).filter((e) => e.kind === 'dayChoice' && e.date === date);
+    undoIds(med.id, choices.map((e) => e.id));
+    setSheet(null);
+    setToast({ text: s.savedDay(formatDay(date, lang)), undo: () => append(med.id, choices.map((e) => ({ ...e, id: newId() }))) });
   };
 
   const switchLanguage = () => {
     if (data) persist({ ...data, lang: lang === 'es' ? 'en' : 'es' });
   };
 
+  const shiftMonth = (delta: number) =>
+    setView((v) => {
+      const m = v.month + delta;
+      return m < 1 ? { year: v.year - 1, month: 12 } : m > 12 ? { year: v.year + 1, month: 1 } : { year: v.year, month: m };
+    });
+
   // Scenes for screenshots: open the right panel once.
   const sceneDone = useRef(false);
   useEffect(() => {
     if (!startScene || !data || sceneDone.current) return;
     sceneDone.current = true;
-    const ui: SceneUi = startScene.ui;
-    const med = data.meds.find((m) => 'medId' in ui && m.id === ui.medId);
-    if (ui.open === 'confirmAgain' && med) doTake(med, {});
-    if (ui.open === 'earlier' && med) setSheet({ kind: 'take', medId: med.id, askTime: true });
-    if (ui.open === 'toast' && med) {
-      const last = eventsOf(med.id).at(-1);
-      if (last?.kind === 'take') setToast({ text: s.savedTook(formatHalves(last.halves), formatTime(new Date(last.takenAt))), medId: med.id, eventId: last.id });
-      if (last?.kind === 'dayChoice') setToast({ text: s.savedDay(med.doses[last.slot].time, formatHalves(last.halves)), medId: med.id, eventId: last.id });
-    }
+    const ui = startScene.ui;
+    const med = data.meds.find((m) => m.id === startScene.selected);
+    if (ui.open === 'day') setSheet({ kind: 'day', date: ui.date });
+    if (ui.open === 'raise' && med) saveDay(med, ui.date, { slots: [{ slot: 0, halves: ui.halves }], extraHalves: 0 });
   });
 
   if (!data) return <View style={styles.screen} />;
 
-  const sheetMed = sheet && 'medId' in sheet ? data.meds.find((m) => m.id === sheet.medId) : undefined;
-  const heading = formatDate(now, lang);
+  const med = data.meds.find((m) => m.id === selected) ?? data.meds[0];
+  const events = med ? data.events[med.id] ?? [] : [];
+  const info = med ? todayInfo(med, events, now) : null;
+  const days = med ? monthView(med, events, now, view.year, view.month) : [];
+  const isCurrentMonth = view.year === now.getFullYear() && view.month === now.getMonth() + 1;
+  const sheetDay = sheet?.kind === 'day' && med ? dayView(med, events, now, sheet.date) : null;
 
   let refreshLine = '';
   let refreshDetail = '';
@@ -177,33 +203,53 @@ export default function App() {
     <View style={styles.screen}>
       <ScrollView contentContainerStyle={styles.content}>
         <View style={styles.header}>
-          <Text style={styles.date} accessibilityRole="header">
-            {heading.charAt(0).toUpperCase() + heading.slice(1)}
-          </Text>
+          <Text style={styles.date} accessibilityRole="header">{formatToday(now, lang)}</Text>
           <Pressable accessibilityRole="button" onPress={switchLanguage} style={({ pressed }) => [styles.lang, pressed && styles.pressed]}>
             <Text style={styles.langText}>{s.switchTo}</Text>
           </Pressable>
         </View>
         {data.demo ? <Text style={styles.demo}>{s.demoNote}</Text> : null}
 
-        {data.meds.map((med) => {
-          const events = data.events[med.id] ?? [];
-          return (
-            <MedCard
-              key={med.id}
-              med={med}
-              status={todayStatus(med, events, now)}
-              supply={supplyLastsUntil(med, events, now)}
-              lang={lang}
+        {data.meds.length > 1 ? (
+          <View style={styles.tabs}>
+            {data.meds.map((m) => {
+              const on = m.id === med?.id;
+              return (
+                <Pressable
+                  key={m.id}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: on }}
+                  onPress={() => setSelected(m.id)}
+                  style={({ pressed }) => [styles.tab, on && styles.tabOn, pressed && styles.pressed]}
+                >
+                  <Text style={[styles.tabText, on && styles.tabTextOn]}>{m.name}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+
+        {med && info ? (
+          <>
+            <TodayCard info={info} lang={lang} s={s} onChange={() => setSheet({ kind: 'day', date: localDateOf(now) })} />
+            <Calendar
+              year={view.year}
+              month={view.month}
+              days={days}
+              lastDay={info.supply.lastDay}
               s={s}
-              onTake={() => doTake(med, {})}
-              onEarlier={() => setSheet({ kind: 'take', medId: med.id, askTime: true })}
-              onRefill={() => setSheet({ kind: 'refill', medId: med.id })}
-              onFix={() => setSheet({ kind: 'fix', medId: med.id })}
-              onStep={(slot, halves) => doStep(med, slot, halves)}
+              isCurrentMonth={isCurrentMonth}
+              onPrev={() => shiftMonth(-1)}
+              onNext={() => shiftMonth(1)}
+              onThisMonth={() => setView({ year: now.getFullYear(), month: now.getMonth() + 1 })}
+              onPickDay={(date) => setSheet({ kind: 'day', date })}
             />
-          );
-        })}
+            <View style={styles.actions}>
+              <Big label={s.refill} onPress={() => setSheet({ kind: 'refill' })} />
+              <Big label={s.fixCount} onPress={() => setSheet({ kind: 'fix' })} />
+            </View>
+          </>
+        ) : null}
 
         <View style={styles.refresh}>
           <Text style={styles.refreshText}>{refreshLine}</Text>
@@ -214,55 +260,56 @@ export default function App() {
       {toast ? (
         <View style={styles.toast} accessibilityLiveRegion="polite">
           <Text style={styles.toastText}>{toast.text}</Text>
-          {toast.eventId ? (
-            <Pressable accessibilityRole="button" onPress={doUndo} style={({ pressed }) => [styles.undo, pressed && styles.pressed]}>
+          {toast.undo ? (
+            <Pressable accessibilityRole="button" onPress={toast.undo} style={({ pressed }) => [styles.undo, pressed && styles.pressed]}>
               <Text style={styles.undoText}>{s.undo}</Text>
             </Pressable>
           ) : null}
         </View>
       ) : null}
 
-      {sheet?.kind === 'confirm' ? (
-        <ConfirmSheet s={s} takes={sheet.takes} question={sheet.question} yes={sheet.yes} onYes={sheet.onYes} onNo={() => setSheet(null)} />
-      ) : null}
-      {sheet?.kind === 'take' && sheetMed ? (
-        <TakeSheet
+      {sheetDay && med ? (
+        <DaySheet
+          key={sheetDay.date}
+          day={sheetDay}
+          halfStep={med.halfStep}
+          lang={lang}
           s={s}
-          title={sheet.askTime ? s.whenTitle : s.nowTitle}
-          now={now}
-          askTime={sheet.askTime}
-          initialHalves={todayStatus(sheetMed, eventsOf(sheetMed.id), now).nextHalves || (sheetMed.doses[0]?.halves ?? 2)}
-          amountAt={(when) => todayStatus(sheetMed, eventsOf(sheetMed.id), when).nextHalves}
-          step={sheetMed.halfStep ? 1 : 2}
-          onSave={(takenAt, halves) => doTake(sheetMed, { takenAt: sheet.askTime ? takenAt : undefined, halves })}
-          onCancel={() => setSheet(null)}
+          onSave={(changes) => saveDay(med, sheetDay.date, changes)}
+          onRemoveExtra={(id) => removeExtra(med, id)}
+          onBackToSchedule={() => backToSchedule(med, sheetDay.date)}
+          onClose={() => setSheet(null)}
         />
       ) : null}
-      {sheet?.kind === 'refill' && sheetMed ? (
+      {sheet?.kind === 'confirm' ? (
+        <ConfirmSheet s={s} facts={sheet.facts} question={sheet.question} onYes={sheet.onYes} onNo={() => setSheet(null)} />
+      ) : null}
+      {sheet?.kind === 'refill' && med ? (
         <RefillSheet
           s={s}
           onSave={(n) => {
             const r = refill(clock(), n, newId());
             if (!r.ok) return false;
-            append(sheetMed.id, r.event);
+            append(med.id, [r.event]);
             setSheet(null);
-            setToast({ text: s.savedRefill(n), medId: sheetMed.id, eventId: r.event.id });
+            setToast({ text: s.savedRefill(n), undo: () => undoIds(med.id, [r.event.id]) });
             return true;
           }}
           onCancel={() => setSheet(null)}
         />
       ) : null}
-      {sheet?.kind === 'fix' && sheetMed ? (
+      {sheet?.kind === 'fix' && med && info ? (
         <FixSheet
           s={s}
-          {...todayStatus(sheetMed, eventsOf(sheetMed.id), now).stock}
-          halfStep={sheetMed.halfStep}
+          wholes={info.stock.wholes}
+          savedHalves={info.stock.savedHalves}
+          halfStep={med.halfStep}
           onSave={(w, h) => {
             const r = fixCount(clock(), w, h, newId());
             if (!r.ok) return false;
-            append(sheetMed.id, r.event);
+            append(med.id, [r.event]);
             setSheet(null);
-            setToast({ text: s.savedCount(w), medId: sheetMed.id, eventId: r.event.id });
+            setToast({ text: s.savedCount(w), undo: () => undoIds(med.id, [r.event.id]) });
             return true;
           }}
           onCancel={() => setSheet(null)}
@@ -274,17 +321,39 @@ export default function App() {
   );
 }
 
+function Big({ label, onPress }: { label: string; onPress: () => void }) {
+  return (
+    <Pressable accessibilityRole="button" onPress={onPress} style={({ pressed }) => [styles.big, pressed && styles.pressed]}>
+      <Text style={styles.bigText}>{label}</Text>
+    </Pressable>
+  );
+}
+
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: color.bg },
-  content: { paddingHorizontal: 16, paddingTop: 64, paddingBottom: 160, gap: 16 },
-  header: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
+  content: { paddingHorizontal: 12, paddingTop: 64, paddingBottom: 160, gap: 14 },
+  header: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, paddingHorizontal: 4 },
   date: { flex: 1, fontSize: size.title, fontWeight: '700', color: color.text },
   lang: {
     minHeight: 48, paddingHorizontal: 14, borderRadius: 12, borderWidth: 2, borderColor: color.primary,
     alignItems: 'center', justifyContent: 'center',
   },
   langText: { fontSize: size.small, fontWeight: '700', color: color.primary },
-  demo: { fontSize: size.small, color: color.soft },
+  demo: { fontSize: size.small, color: color.soft, paddingHorizontal: 4 },
+  tabs: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  tab: {
+    minHeight: size.touchSmall, paddingHorizontal: 16, borderRadius: 26, borderWidth: 2, borderColor: color.primary,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF',
+  },
+  tabOn: { backgroundColor: color.primary },
+  tabText: { fontSize: size.body, fontWeight: '700', color: color.primary },
+  tabTextOn: { color: color.primaryText },
+  actions: { flexDirection: 'row', gap: 10 },
+  big: {
+    flex: 1, minHeight: size.touch, borderRadius: 16, backgroundColor: color.primary, alignItems: 'center',
+    justifyContent: 'center', paddingHorizontal: 8,
+  },
+  bigText: { fontSize: size.body, fontWeight: '700', color: color.primaryText, textAlign: 'center' },
   pressed: { opacity: 0.75 },
   refresh: { borderRadius: 14, borderWidth: 2, borderColor: color.line, padding: 14, gap: 2 },
   refreshText: { fontSize: size.body, fontWeight: '600', color: color.text },
