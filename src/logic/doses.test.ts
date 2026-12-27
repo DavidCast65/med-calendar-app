@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   EVERY_DAY, WEEKDAYS, WEEKENDS,
-  addDays, cadenceDayHalves, chooseDayAmount, consume, daysBetween, fixCount, formatHalves, refill,
-  normalizeDoses, stockFrom, supplyLastsUntil, takeDose, todayStatus, undo, validateMed, weekdayOf,
+  addDays, addExtra, consume, dayView, daysBetween, fixCount, formatHalves, monthView, normalizeDoses, refill,
+  setDayAmount, setSchedule, stockNow, supplyLastsUntil, todayInfo, undo, validateMed, weekdayOf,
   type Med, type MedEvent, type Result,
 } from './doses.ts';
 
@@ -17,14 +17,11 @@ const splitE: Med = {
 };
 const nightlyB: Med = { id: 'b', name: 'Tablet B', days: EVERY_DAY, doses: [{ time: '21:00', halves: 2 }], halfStep: false, lowWarningDays: 7 };
 const weekendC: Med = { id: 'c', name: 'Tablet C', days: WEEKENDS, doses: [{ time: '09:00', halves: 2 }], halfStep: false, lowWarningDays: 7 };
-const twiceD: Med = {
-  id: 'd', name: 'Tablet D', days: EVERY_DAY, halfStep: false, lowWarningDays: 7,
-  doses: [{ time: '08:00', halves: 2 }, { time: '20:00', halves: 2 }],
-};
 
 // Local times (tests work in any time zone). 2027-01-04 is a Monday.
 const at = (day: number, h: number, m = 0) => new Date(2027, 0, day, h, m);
-const MON = 4, TUE = 5, SAT = 9;
+const MON = 4, TUE = 5, WED = 6, THU = 7, SAT = 9;
+const date = (day: number) => `2027-01-${String(day).padStart(2, '0')}`;
 
 function diary() {
   const events: MedEvent[] = [];
@@ -38,21 +35,22 @@ function diary() {
   return { events, nextId, add };
 }
 
-function withStock(wholes: number, savedHalves = 0) {
+// She enters her count on Monday at 7:00, before the first dose.
+function withStock(wholes: number, savedHalves = 0, when = at(MON, 7)) {
   const d = diary();
-  d.add(fixCount(at(1, 12), wholes, savedHalves, d.nextId()));
+  d.add(fixCount(when, wholes, savedHalves, d.nextId()));
   return d;
 }
 
 const reason = (r: Result<unknown>) => (r.ok ? 'ok' : r.reason);
 
-// ---------- dates and amounts ----------
+// ---------- basics ----------
 
 test('dates: weekdays, adding days across month and year, distances', () => {
-  assert.equal(weekdayOf('2027-01-04'), 1); // Monday
-  assert.equal(weekdayOf('2027-01-10'), 0); // Sunday
+  assert.equal(weekdayOf('2027-01-04'), 1);
+  assert.equal(weekdayOf('2027-01-10'), 0);
   assert.equal(addDays('2026-12-30', 3), '2027-01-02');
-  assert.equal(addDays('2028-02-28', 1), '2028-02-29'); // leap year
+  assert.equal(addDays('2028-02-28', 1), '2028-02-29');
   assert.equal(daysBetween('2027-01-04', '2027-01-15'), 11);
 });
 
@@ -60,242 +58,14 @@ test('amounts are shown as 1, 1½, ½', () => {
   assert.equal(formatHalves(2), '1');
   assert.equal(formatHalves(3), '1½');
   assert.equal(formatHalves(1), '½');
-  assert.equal(formatHalves(4), '2');
+  assert.equal(formatHalves(17), '8½');
 });
 
-test('her daily amount adds up every dose time', () => {
-  assert.equal(cadenceDayHalves(onceF), 3);
-  assert.equal(cadenceDayHalves(splitE), 3);
-  assert.equal(cadenceDayHalves(twiceD), 4);
-});
-
-// ---------- half capsules ----------
-
-test('1½ opens a capsule and saves the other half', () => {
+test('half capsules: 1½ opens one and saves the other half; the next ½ uses it', () => {
   assert.deepEqual(consume({ wholes: 10, savedHalves: 0 }, 3), { wholes: 8, savedHalves: 1 });
-});
-
-test('the next 1½ uses the saved half instead of opening another capsule', () => {
   assert.deepEqual(consume({ wholes: 8, savedHalves: 1 }, 3), { wholes: 7, savedHalves: 0 });
-});
-
-test('a 1-capsule day leaves a saved half untouched', () => {
   assert.deepEqual(consume({ wholes: 8, savedHalves: 1 }, 2), { wholes: 7, savedHalves: 1 });
 });
-
-test('status shows when a saved half is waiting', () => {
-  const d = withStock(10);
-  d.add(takeDose(onceF, d.events, at(MON, 8), d.nextId()));
-  const s = todayStatus(onceF, d.events, at(MON, 9));
-  assert.equal(s.savedHalfWaiting, true);
-  assert.deepEqual(s.stock, { wholes: 8, savedHalves: 1 });
-});
-
-// ---------- her set amount: a tap means it ----------
-
-test('1½ at once: a tap records 1½, no question', () => {
-  const d = withStock(10);
-  const s = todayStatus(onceF, d.events, at(MON, 8));
-  assert.equal(s.nextHalves, 3);
-  assert.equal(s.caution, null);
-  const take = d.add(takeDose(onceF, d.events, at(MON, 8), d.nextId()));
-  assert.equal(take.halves, 3);
-  assert.equal(take.extra, false);
-});
-
-test('1 + ½ split: the morning tap records 1, the afternoon tap records ½, no questions', () => {
-  const d = withStock(10);
-  assert.equal(todayStatus(splitE, d.events, at(MON, 8)).nextHalves, 2);
-  const m = d.add(takeDose(splitE, d.events, at(MON, 8), d.nextId()));
-  assert.equal(m.halves, 2);
-  assert.equal(m.slot, 0);
-  const s = todayStatus(splitE, d.events, at(MON, 13));
-  assert.equal(s.currentSlot, 1);
-  assert.equal(s.nextHalves, 1);
-  assert.equal(s.caution, null);
-  const a = d.add(takeDose(splitE, d.events, at(MON, 13), d.nextId()));
-  assert.equal(a.halves, 1);
-  assert.equal(a.extra, false);
-  assert.deepEqual(stockFrom(d.events), { wholes: 8, savedHalves: 1 });
-  // each dose time shows what was taken
-  const after = todayStatus(splitE, d.events, at(MON, 14));
-  assert.equal(after.slots[0].takes.length, 1);
-  assert.equal(after.slots[1].takes.length, 1);
-  assert.equal(after.halvesTakenToday, 3);
-});
-
-test('split: a second afternoon ½ asks first, showing both earlier doses', () => {
-  const d = withStock(10);
-  d.add(takeDose(splitE, d.events, at(MON, 8), d.nextId()));
-  d.add(takeDose(splitE, d.events, at(MON, 13), d.nextId()));
-  const r = takeDose(splitE, d.events, at(MON, 15), d.nextId());
-  assert.equal(reason(r), 'needsConfirm');
-  assert.ok(!r.ok && 'caution' in r && r.caution === 'alreadyTaken' && r.takes.length === 2);
-});
-
-// ---------- − / + : changing today only ----------
-
-test('1½ at once: one tap down to 1 for today; tomorrow is 1½ again', () => {
-  const d = withStock(10);
-  const c = d.add(chooseDayAmount(onceF, d.events, at(MON, 7), 0, 2, d.nextId()));
-  assert.equal(c.aboveUsual, false);
-  assert.equal(todayStatus(onceF, d.events, at(MON, 7)).nextHalves, 2);
-  assert.equal(todayStatus(onceF, d.events, at(TUE, 7)).nextHalves, 3);
-  const take = d.add(takeDose(onceF, d.events, at(MON, 8), d.nextId()));
-  assert.equal(take.halves, 2);
-});
-
-test('split: one tap takes the afternoon ½ off today ("none today")', () => {
-  const d = withStock(10);
-  d.add(chooseDayAmount(splitE, d.events, at(MON, 7), 1, 0, d.nextId()));
-  const s = todayStatus(splitE, d.events, at(MON, 13));
-  assert.equal(s.nextHalves, 0);
-  assert.equal(s.caution, null);
-  assert.equal(s.planDayHalves, 2);
-  assert.equal(reason(takeDose(splitE, d.events, at(MON, 13), d.nextId())), 'chooseAmount'); // nothing planned now
-  assert.equal(todayStatus(splitE, d.events, at(TUE, 13)).nextHalves, 1); // back tomorrow
-});
-
-test('raising today above her set amount asks first; after yes, that amount is her day', () => {
-  const d = withStock(10);
-  const ask = chooseDayAmount(oneA, d.events, at(MON, 7), 0, 3, d.nextId());
-  assert.equal(reason(ask), 'needsConfirm');
-  assert.ok(!ask.ok && 'caution' in ask && ask.caution === 'aboveUsual');
-  const c = d.add(chooseDayAmount(oneA, d.events, at(MON, 7), 0, 3, d.nextId(), { confirmed: true }));
-  assert.equal(c.aboveUsual, true); // marked in the diary
-  const take = d.add(takeDose(oneA, d.events, at(MON, 8), d.nextId()));
-  assert.equal(take.halves, 3);
-  assert.equal(take.extra, false); // she already confirmed the day
-});
-
-test('lowering a raised day never asks', () => {
-  const d = withStock(10);
-  d.add(chooseDayAmount(oneA, d.events, at(MON, 7), 0, 4, d.nextId(), { confirmed: true }));
-  assert.equal(chooseDayAmount(oneA, d.events, at(MON, 7, 1), 0, 3, d.nextId()).ok, true);
-});
-
-test('undo a day change: back to her set amount', () => {
-  const d = withStock(10);
-  const c = d.add(chooseDayAmount(onceF, d.events, at(MON, 7), 0, 2, d.nextId()));
-  d.add(undo(d.events, c.id, at(MON, 7, 1), d.nextId()));
-  assert.equal(todayStatus(onceF, d.events, at(MON, 7, 2)).nextHalves, 3);
-});
-
-test('the day amount can be changed after a dose; earlier doses stay as recorded', () => {
-  const d = withStock(10);
-  const take = d.add(takeDose(onceF, d.events, at(MON, 8), d.nextId()));
-  d.add(chooseDayAmount(onceF, d.events, at(MON, 9), 0, 2, d.nextId()));
-  assert.equal(todayStatus(onceF, d.events, at(MON, 9)).slots[0].halves, 2);
-  assert.equal(take.halves, 3);
-  assert.deepEqual(stockFrom(d.events), { wholes: 8, savedHalves: 1 });
-});
-
-// ---------- her choice: confirm, never refuse ----------
-
-test('a second press for the same dose time asks to confirm, showing what was taken', () => {
-  const d = withStock(10);
-  const first = d.add(takeDose(oneA, d.events, at(MON, 8, 5), d.nextId()));
-  assert.equal(first.extra, false);
-  const again = takeDose(oneA, d.events, at(MON, 9), d.nextId());
-  assert.ok(!again.ok && again.reason === 'needsConfirm' && 'caution' in again);
-  assert.equal(again.caution, 'alreadyTaken');
-  assert.equal(again.takes.length, 1);
-  assert.equal(again.takes[0].takenAt, at(MON, 8, 5).toISOString()); // "already taken at 8:05"
-});
-
-test('after confirming, the second dose is recorded and marked extra', () => {
-  const d = withStock(10);
-  d.add(takeDose(oneA, d.events, at(MON, 8), d.nextId()));
-  const extra = d.add(takeDose(oneA, d.events, at(MON, 9), d.nextId(), { confirmed: true }));
-  assert.equal(extra.extra, true);
-  assert.equal(stockFrom(d.events).wholes, 8);
-});
-
-test('a physician-directed amount (2 capsules) is allowed after confirming', () => {
-  const d = withStock(10);
-  const ask = takeDose(onceF, d.events, at(MON, 8), d.nextId(), { halves: 4 });
-  assert.ok(!ask.ok && ask.reason === 'needsConfirm' && 'caution' in ask && ask.caution === 'aboveUsual');
-  const take = d.add(takeDose(onceF, d.events, at(MON, 8), d.nextId(), { halves: 4, confirmed: true }));
-  assert.equal(take.halves, 4);
-  assert.equal(take.extra, true);
-  assert.equal(stockFrom(d.events).wholes, 8);
-});
-
-test('any amount can be recorded directly, e.g. an extra half later in the day', () => {
-  const d = withStock(10);
-  d.add(takeDose(oneA, d.events, at(MON, 8), d.nextId())); // 1
-  const half = d.add(takeDose(oneA, d.events, at(MON, 13), d.nextId(), { halves: 1, confirmed: true }));
-  assert.equal(half.halves, 1);
-  assert.deepEqual(stockFrom(d.events), { wholes: 8, savedHalves: 1 }); // opened one, half saved
-});
-
-test('if she changes her set amount, it stops asking for confirmation', () => {
-  const d = withStock(10);
-  const newUsual: Med = { ...oneA, doses: [{ time: '08:00', halves: 4 }] };
-  const s = todayStatus(newUsual, d.events, at(MON, 8));
-  assert.equal(s.nextHalves, 4);
-  assert.equal(s.caution, null);
-});
-
-test('typing slips are caught as data errors, not medical limits', () => {
-  const d = withStock(10);
-  assert.equal(reason(chooseDayAmount(oneA, d.events, at(MON, 7), 0, 2.5, 'x')), 'badNumber');
-  assert.equal(reason(chooseDayAmount(oneA, d.events, at(MON, 7), 0, 500, 'x')), 'badNumber');
-  assert.equal(reason(chooseDayAmount(oneA, d.events, at(MON, 7), 0, -1, 'x')), 'badNumber');
-  assert.equal(reason(chooseDayAmount(oneA, d.events, at(MON, 7), 3, 2, 'x')), 'badSlot');
-  assert.equal(reason(takeDose(oneA, d.events, at(MON, 8), 'x', { halves: -1, confirmed: true })), 'badNumber');
-  assert.equal(reason(takeDose(oneA, d.events, at(MON, 8), 'x', { halves: 0, confirmed: true })), 'badNumber');
-});
-
-// ---------- no make-up doses suggested ----------
-
-test('a missed morning dose is not offered in the evening; recording one asks first', () => {
-  const d = withStock(20);
-  const evening = d.add(takeDose(twiceD, d.events, at(MON, 20), d.nextId()));
-  assert.equal(evening.slot, 1);
-  assert.equal(evening.extra, false);
-  const more = takeDose(twiceD, d.events, at(MON, 20, 30), d.nextId());
-  assert.ok(!more.ok && more.reason === 'needsConfirm');
-});
-
-test('a dose a little early or late counts for the nearest dose time', () => {
-  const d = withStock(20);
-  assert.equal(todayStatus(twiceD, d.events, at(MON, 13)).currentSlot, 0); // before 14:00 midpoint
-  assert.equal(todayStatus(twiceD, d.events, at(MON, 15)).currentSlot, 1); // after it
-  assert.equal(todayStatus(twiceD, d.events, at(MON, 6)).currentSlot, 0);
-  assert.equal(todayStatus(splitE, d.events, at(MON, 10, 29)).currentSlot, 0); // midpoint 10:30
-  assert.equal(todayStatus(splitE, d.events, at(MON, 10, 31)).currentSlot, 1);
-});
-
-test("yesterday's missed dose is not carried over to today", () => {
-  const d = withStock(10);
-  const s = todayStatus(oneA, d.events, at(TUE, 8));
-  assert.equal(s.halvesTakenToday, 0);
-  assert.equal(s.nextHalves, 2); // the normal amount, not a doubled one
-  d.add(takeDose(oneA, d.events, at(TUE, 8), d.nextId()));
-  const again = takeDose(oneA, d.events, at(TUE, 12), d.nextId());
-  assert.ok(!again.ok && again.reason === 'needsConfirm');
-});
-
-test('a dose on an unscheduled day is recorded without prompting; a second asks first', () => {
-  const d = withStock(10);
-  const s = todayStatus(oneA, d.events, at(SAT, 10));
-  assert.equal(s.scheduled, false);
-  assert.equal(s.caution, null);
-  const take = d.add(takeDose(oneA, d.events, at(SAT, 10), d.nextId()));
-  assert.equal(take.scheduled, false);
-  const again = takeDose(oneA, d.events, at(SAT, 18), d.nextId());
-  assert.ok(!again.ok && again.reason === 'needsConfirm');
-});
-
-test('"today" follows the date on the phone when the dose was recorded (travel)', () => {
-  const d = withStock(10);
-  d.add(takeDose(oneA, d.events, at(MON, 23, 30), d.nextId()));
-  assert.equal(d.events.at(-1)!.localDate, '2027-01-04');
-  assert.equal(todayStatus(oneA, d.events, at(TUE, 8)).halvesTakenToday, 0);
-});
-
-// ---------- her settings ----------
 
 test('her settings are checked only for data mistakes', () => {
   assert.deepEqual(validateMed(oneA), []);
@@ -311,194 +81,247 @@ test('her settings are checked only for data mistakes', () => {
   ]);
 });
 
-// ---------- undo, refill, fix my count ----------
+// ---------- assumed: doses count by themselves ----------
 
-test('undo puts the count back and allows the dose again', () => {
+test('before the dose time nothing is counted', () => {
   const d = withStock(10);
-  const take = d.add(takeDose(oneA, d.events, at(MON, 8), d.nextId()));
-  assert.equal(stockFrom(d.events).wholes, 9);
-  d.add(undo(d.events, take.id, at(MON, 8, 1), d.nextId()));
-  assert.equal(stockFrom(d.events).wholes, 10);
-  assert.equal(todayStatus(oneA, d.events, at(MON, 8, 2)).caution, null);
-  assert.equal(undo(d.events, take.id, at(MON, 8, 3), d.nextId()).ok, false); // already undone
-  assert.equal(undo(d.events, 'nope', at(MON, 8, 3), d.nextId()).ok, false);
+  assert.deepEqual(stockNow(onceF, d.events, at(MON, 7, 30)), { wholes: 10, savedHalves: 0 });
 });
 
-test('undo a 1½ dose, choose 1, take again', () => {
+test('at the dose time it counts by itself, with no tap', () => {
   const d = withStock(10);
-  const take = d.add(takeDose(onceF, d.events, at(MON, 8), d.nextId()));
-  d.add(undo(d.events, take.id, at(MON, 8, 1), d.nextId()));
-  d.add(chooseDayAmount(onceF, d.events, at(MON, 8, 2), 0, 2, d.nextId()));
-  d.add(takeDose(onceF, d.events, at(MON, 8, 3), d.nextId()));
-  assert.deepEqual(stockFrom(d.events), { wholes: 9, savedHalves: 0 });
+  assert.deepEqual(stockNow(onceF, d.events, at(MON, 8)), { wholes: 8, savedHalves: 1 });
+  assert.deepEqual(stockNow(onceF, d.events, at(MON, 9)), { wholes: 8, savedHalves: 1 });
 });
 
-test('refill adds capsules; silly numbers are refused', () => {
-  const d = withStock(3, 1);
-  d.add(refill(at(MON, 12), 30, d.nextId()));
-  assert.deepEqual(stockFrom(d.events), { wholes: 33, savedHalves: 1 });
-  assert.equal(refill(at(MON, 12), 0, 'x').ok, false);
-  assert.equal(refill(at(MON, 12), -5, 'x').ok, false);
-  assert.equal(refill(at(MON, 12), 2.5, 'x').ok, false);
-});
-
-test('fix my count sets the exact count, and can be undone', () => {
+test('days later: every scheduled dose has counted, weekends skipped', () => {
   const d = withStock(10);
-  d.add(takeDose(oneA, d.events, at(MON, 8), d.nextId()));
-  const fix = d.add(fixCount(at(MON, 12), 12, 1, d.nextId()));
-  assert.deepEqual(stockFrom(d.events), { wholes: 12, savedHalves: 1 });
-  d.add(undo(d.events, fix.id, at(MON, 12, 1), d.nextId()));
-  assert.deepEqual(stockFrom(d.events), { wholes: 9, savedHalves: 0 });
-  assert.equal(fixCount(at(MON, 12), -1, 0, 'x').ok, false);
+  assert.deepEqual(stockNow(onceF, d.events, at(THU, 9)), { wholes: 4, savedHalves: 0 }); // Mon–Thu
+  assert.deepEqual(stockNow(onceF, d.events, at(11, 7)), { wholes: 2, savedHalves: 1 }); // + Fri, not Sat/Sun
 });
 
-test('a count that goes below zero is flagged for fixing, not hidden', () => {
-  const d = withStock(0);
-  d.add(takeDose(nightlyB, d.events, at(MON, 21), d.nextId())); // she took one the app did not know about
-  assert.equal(todayStatus(nightlyB, d.events, at(MON, 22)).needsCountFix, true);
+test('split: the morning 1 counts at 8:00, the ½ at 13:00', () => {
+  const d = withStock(10);
+  assert.deepEqual(stockNow(splitE, d.events, at(MON, 10)), { wholes: 9, savedHalves: 0 });
+  assert.deepEqual(stockNow(splitE, d.events, at(MON, 13)), { wholes: 8, savedHalves: 1 });
+});
+
+test('today shows each dose as scheduled: passed or still to come, never "confirmed"', () => {
+  const d = withStock(10);
+  const before = todayInfo(splitE, d.events, at(MON, 10)).day;
+  assert.equal(before.slots[0].passed, true);
+  assert.equal(before.slots[1].passed, false);
+  assert.equal(before.slots[0].changed, false);
+  assert.equal(before.totalHalves, 3);
+});
+
+test('a night dose at 21:00 counts that day; after midnight it is the next day', () => {
+  const d = withStock(10);
+  assert.deepEqual(stockNow(nightlyB, d.events, at(MON, 23, 30)), { wholes: 9, savedHalves: 0 });
+  assert.equal(todayInfo(nightlyB, d.events, at(TUE, 0, 30)).day.slots[0].passed, false);
+});
+
+// ---------- correcting a day ----------
+
+test('she changes a past day to none: the capsule comes back', () => {
+  const d = withStock(10);
+  const c = d.add(setDayAmount(onceF, d.events, at(THU, 9), date(TUE), 0, 0, d.nextId()));
+  assert.equal(c.aboveUsual, false);
+  assert.deepEqual(stockNow(onceF, d.events, at(THU, 9)), { wholes: 5, savedHalves: 1 });
+  assert.equal(dayView(onceF, d.events, at(THU, 9), date(TUE)).slots[0].changed, true);
+});
+
+test('one tap down to 1 today changes only today', () => {
+  const d = withStock(10);
+  d.add(setDayAmount(onceF, d.events, at(MON, 7), date(MON), 0, 2, d.nextId()));
+  assert.deepEqual(stockNow(onceF, d.events, at(MON, 9)), { wholes: 9, savedHalves: 0 });
+  assert.equal(dayView(onceF, d.events, at(MON, 9), date(TUE)).slots[0].halves, 3);
+});
+
+test('raising a day above her usual asks first, showing that day; after yes it is marked', () => {
+  const d = withStock(10);
+  const ask = setDayAmount(oneA, d.events, at(MON, 9), date(MON), 0, 3, d.nextId());
+  assert.equal(reason(ask), 'needsConfirm');
+  assert.ok(!ask.ok && 'day' in ask && ask.caution === 'aboveUsual' && ask.day.slots[0].halves === 2);
+  const c = d.add(setDayAmount(oneA, d.events, at(MON, 9), date(MON), 0, 3, d.nextId(), { confirmed: true }));
+  assert.equal(c.aboveUsual, true);
+  assert.deepEqual(stockNow(oneA, d.events, at(MON, 9)), { wholes: 8, savedHalves: 1 });
+});
+
+test('lowering a raised day never asks', () => {
+  const d = withStock(10);
+  d.add(setDayAmount(oneA, d.events, at(MON, 7), date(MON), 0, 4, d.nextId(), { confirmed: true }));
+  assert.equal(setDayAmount(oneA, d.events, at(MON, 7), date(MON), 0, 3, d.nextId()).ok, true);
+});
+
+test('undo a change: back to her schedule', () => {
+  const d = withStock(10);
+  const c = d.add(setDayAmount(onceF, d.events, at(THU, 9), date(TUE), 0, 0, d.nextId()));
+  d.add(undo(d.events, c.id, at(THU, 9, 1), d.nextId()));
+  assert.deepEqual(stockNow(onceF, d.events, at(THU, 9, 2)), { wholes: 4, savedHalves: 0 });
+  assert.equal(undo(d.events, c.id, at(THU, 9, 3), d.nextId()).ok, false); // already undone
+});
+
+test('a future day can be planned, e.g. none during a trip; "lasts until" moves later', () => {
+  const d = withStock(10);
+  assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 7)).lastDay, '2027-01-11');
+  d.add(setDayAmount(onceF, d.events, at(MON, 7), date(WED), 0, 0, d.nextId()));
+  assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 7)).lastDay, '2027-01-12');
+});
+
+// ---------- extra doses ----------
+
+test('an extra dose on a scheduled day asks first and is marked extra', () => {
+  const d = withStock(10);
+  const ask = addExtra(onceF, d.events, at(MON, 13), date(MON), 1, d.nextId());
+  assert.ok(!ask.ok && 'day' in ask && ask.caution === 'aboveUsual' && ask.day.totalHalves === 3);
+  const e = d.add(addExtra(onceF, d.events, at(MON, 13), date(MON), 1, d.nextId(), { confirmed: true }));
+  assert.equal(e.extra, true);
+  assert.deepEqual(stockNow(onceF, d.events, at(MON, 14)), { wholes: 8, savedHalves: 0 }); // used the saved half
+});
+
+test('a dose on a day off: the first is recorded without asking; a second asks', () => {
+  const d = withStock(10);
+  const e = d.add(addExtra(oneA, d.events, at(SAT, 10), date(SAT), 2, d.nextId()));
+  assert.equal(e.extra, false);
+  assert.equal(e.scheduled, false);
+  const again = addExtra(oneA, d.events, at(SAT, 18), date(SAT), 2, d.nextId());
+  assert.ok(!again.ok && 'caution' in again && again.caution === 'alreadyTaken');
+});
+
+test('an extra dose can be added to an earlier day, not a future one', () => {
+  const d = withStock(10);
+  const e = d.add(addExtra(oneA, d.events, at(WED, 9), date(MON), 1, d.nextId(), { confirmed: true }));
+  assert.equal(e.localDate, date(MON));
+  assert.equal(new Date(e.takenAt).getDate(), MON);
+  assert.equal(reason(addExtra(oneA, d.events, at(WED, 9), date(THU), 1, d.nextId())), 'futureTime');
+});
+
+// ---------- count, refills, schedule changes ----------
+
+test('a refill adds; a count fix resets and earlier doses are not counted again', () => {
+  const d = withStock(10);
+  d.add(fixCount(at(WED, 12), 20, 0, d.nextId()));
+  assert.deepEqual(stockNow(onceF, d.events, at(THU, 9)), { wholes: 18, savedHalves: 1 });
+  d.add(refill(at(THU, 10), 30, d.nextId()));
+  assert.deepEqual(stockNow(onceF, d.events, at(THU, 10)), { wholes: 48, savedHalves: 1 });
+  assert.equal(refill(at(THU, 10), 0, 'x').ok, false);
+  assert.equal(fixCount(at(THU, 10), -1, 0, 'x').ok, false);
+});
+
+test('counting starts with her first count: nothing before it is counted', () => {
+  const none = diary();
+  const info = todayInfo(onceF, none.events, at(MON, 9));
+  assert.equal(info.counting, false);
+  assert.equal(info.day.leftAfter, null);
+  assert.equal(info.supply.noCount, true);
+  const d = withStock(10, 0, at(WED, 12));
+  assert.deepEqual(stockNow(onceF, d.events, at(THU, 9)), { wholes: 8, savedHalves: 1 }); // Mon–Wed ignored
+});
+
+test('a schedule change applies from its day; past days keep the old schedule', () => {
+  const d = withStock(10);
+  d.add(setSchedule(onceF, at(WED, 6), WEEKDAYS, [{ time: '08:00', halves: 2 }], d.nextId()));
+  assert.deepEqual(stockNow(onceF, d.events, at(THU, 9)), { wholes: 5, savedHalves: 0 }); // 1½, 1½, 1, 1
+  assert.equal(dayView(onceF, d.events, at(THU, 9), date(MON)).slots[0].usualHalves, 3);
+  assert.equal(dayView(onceF, d.events, at(THU, 9), date(THU)).slots[0].usualHalves, 2);
+  assert.equal(reason(setSchedule(onceF, at(WED, 6), WEEKDAYS, [{ time: '25:00', halves: 2 }], 'x')), 'times');
+});
+
+test('when the count goes below zero, it is flagged for fixing, not hidden', () => {
+  const d = withStock(1);
+  assert.equal(todayInfo(nightlyB, d.events, at(MON, 22)).needsCountFix, false);
+  assert.equal(todayInfo(nightlyB, d.events, at(TUE, 22)).needsCountFix, true);
+});
+
+test('typing slips are caught as data errors, not medical limits', () => {
+  const d = withStock(10);
+  assert.equal(reason(setDayAmount(oneA, d.events, at(MON, 7), date(MON), 0, 2.5, 'x')), 'badNumber');
+  assert.equal(reason(setDayAmount(oneA, d.events, at(MON, 7), date(MON), 0, 500, 'x')), 'badNumber');
+  assert.equal(reason(setDayAmount(oneA, d.events, at(MON, 7), date(MON), 0, -1, 'x')), 'badNumber');
+  assert.equal(reason(setDayAmount(oneA, d.events, at(MON, 7), date(SAT), 0, 2, 'x')), 'badSlot'); // no dose that day
+  assert.equal(reason(setDayAmount(oneA, d.events, at(MON, 7), 'x', 0, 2, 'x')), 'badDate');
+  assert.equal(reason(addExtra(oneA, d.events, at(MON, 7), date(MON), 0, 'x')), 'badNumber');
+});
+
+// ---------- the calendar ----------
+
+test('calendar: pills left each night, counted down, and the day it runs out', () => {
+  const d = withStock(10);
+  const days = monthView(onceF, d.events, at(MON, 9), 2027, 1);
+  const left = (day: number) => days[day - 1].leftAfter;
+  assert.equal(days.length, 31);
+  assert.equal(days[0].tracked, false); // before counting started
+  assert.equal(left(1), null);
+  assert.equal(left(MON), 17); // 8½
+  assert.equal(left(TUE), 14);
+  assert.equal(left(8), 5); // Friday
+  assert.equal(left(SAT), 5); // weekend: nothing taken
+  assert.equal(days[SAT - 1].scheduled, false);
+  assert.equal(left(11), 2);
+  assert.equal(days[11].short, true); // Tue 12: not enough
+  assert.equal(left(12), 0);
+  assert.equal(days[MON - 1].refill, true); // the day the count was entered
+  assert.equal(days[MON - 1].isToday, true);
+  assert.equal(days[2].isPast, true);
+});
+
+test('calendar: a corrected day and an extra dose show on that day', () => {
+  const d = withStock(10);
+  d.add(setDayAmount(onceF, d.events, at(THU, 9), date(TUE), 0, 2, d.nextId()));
+  d.add(addExtra(onceF, d.events, at(THU, 9), date(WED), 1, d.nextId(), { confirmed: true }));
+  const days = monthView(onceF, d.events, at(THU, 9), 2027, 1);
+  assert.equal(days[TUE - 1].totalHalves, 2);
+  assert.equal(days[TUE - 1].slots[0].changed, true);
+  assert.equal(days[WED - 1].extras.length, 1);
+  assert.equal(days[WED - 1].totalHalves, 4);
 });
 
 // ---------- supply lasts until ----------
 
-test('1 a weekday, 10 left on Monday morning: lasts until Friday next week', () => {
+test('lasts until: 1 a weekday with 10 → Friday next week', () => {
   const d = withStock(10);
-  const sup = supplyLastsUntil(oneA, d.events, at(MON, 7));
-  assert.equal(sup.lastDay, '2027-01-15');
-  assert.equal(sup.daysLeft, 11);
-  assert.equal(sup.low, false);
+  const s = supplyLastsUntil(oneA, d.events, at(MON, 7));
+  assert.equal(s.lastDay, '2027-01-15');
+  assert.equal(s.daysLeft, 11);
+  assert.equal(s.low, false);
 });
 
-test('1½ a weekday, 10 left: lasts until Monday next week (saved halves counted)', () => {
+test('lasts until: 1½ at once and 1 + ½ last the same; passing a dose time changes nothing', () => {
   const d = withStock(10);
   assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 7)).lastDay, '2027-01-11');
-});
-
-test('1 + ½ split lasts exactly as long as 1½ at once', () => {
-  const d = withStock(10);
+  assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 9)).lastDay, '2027-01-11');
   assert.equal(supplyLastsUntil(splitE, d.events, at(MON, 7)).lastDay, '2027-01-11');
+  assert.equal(supplyLastsUntil(splitE, d.events, at(MON, 14)).lastDay, '2027-01-11');
 });
 
-test('taking today does not change the date (it was already counted)', () => {
-  const d = withStock(10);
-  d.add(takeDose(oneA, d.events, at(MON, 8), d.nextId()));
-  assert.equal(supplyLastsUntil(oneA, d.events, at(MON, 9)).lastDay, '2027-01-15');
-  const e = withStock(10);
-  e.add(takeDose(splitE, e.events, at(MON, 8), e.nextId()));
-  assert.equal(supplyLastsUntil(splitE, e.events, at(MON, 9)).lastDay, '2027-01-11');
-});
-
-test('one tap down to 1 today moves the date later, straight away', () => {
+test('lasts until: one tap down to 1 today moves the date later', () => {
   const d = withStock(4);
-  assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 7)).lastDay, '2027-01-05'); // Mon, Tue
-  d.add(chooseDayAmount(onceF, d.events, at(MON, 7), 0, 2, d.nextId()));
-  assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 7, 1)).lastDay, '2027-01-06'); // Mon 1, Tue, Wed 1½
+  assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 7)).lastDay, '2027-01-05');
+  d.add(setDayAmount(onceF, d.events, at(MON, 7), date(MON), 0, 2, d.nextId()));
+  assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 7, 1)).lastDay, '2027-01-06');
 });
 
-test('split: none this afternoon moves the date later', () => {
-  const d = withStock(10);
-  d.add(chooseDayAmount(splitE, d.events, at(MON, 7), 1, 0, d.nextId()));
-  assert.equal(supplyLastsUntil(splitE, d.events, at(MON, 7, 1)).lastDay, '2027-01-12');
-});
-
-test('raising today to 1½ moves the date sooner, straight away', () => {
+test('lasts until: nightly with 3 → Wednesday, low; weekend-only skips weekdays', () => {
   const d = withStock(3);
-  assert.equal(supplyLastsUntil(oneA, d.events, at(MON, 7)).lastDay, '2027-01-06'); // Mon, Tue, Wed
-  d.add(chooseDayAmount(oneA, d.events, at(MON, 7), 0, 3, d.nextId(), { confirmed: true }));
-  assert.equal(supplyLastsUntil(oneA, d.events, at(MON, 7, 1)).lastDay, '2027-01-05');
+  const s = supplyLastsUntil(nightlyB, d.events, at(MON, 7));
+  assert.equal(s.lastDay, '2027-01-06');
+  assert.equal(s.low, true);
+  const w = withStock(2);
+  assert.equal(supplyLastsUntil(weekendC, w.events, at(MON, 7)).lastDay, '2027-01-10');
 });
 
-test('nightly tablet, 3 left: lasts until Wednesday and warns it is low', () => {
-  const d = withStock(3);
-  const sup = supplyLastsUntil(nightlyB, d.events, at(MON, 7));
-  assert.equal(sup.lastDay, '2027-01-06');
-  assert.equal(sup.low, true);
-});
-
-test('weekend-only tablet: weekdays are skipped', () => {
-  const d = withStock(2);
-  assert.equal(supplyLastsUntil(weekendC, d.events, at(MON, 7)).lastDay, '2027-01-10');
-});
-
-test('missed earlier dose today is not counted as still to come', () => {
-  const d = withStock(1);
-  assert.equal(supplyLastsUntil(twiceD, d.events, at(MON, 20)).lastDay, '2027-01-04'); // only the evening dose left
-});
-
-test('nothing left: says empty and low', () => {
-  const d = withStock(0);
-  const sup = supplyLastsUntil(oneA, d.events, at(MON, 7));
-  assert.equal(sup.empty, true);
-  assert.equal(sup.low, true);
-  assert.equal(sup.lastDay, null);
-});
-
-test('last one taken today: lasts until today, low', () => {
-  const d = withStock(1);
-  d.add(takeDose(oneA, d.events, at(MON, 8), d.nextId()));
-  const sup = supplyLastsUntil(oneA, d.events, at(MON, 9));
-  assert.equal(sup.lastDay, '2027-01-04');
-  assert.equal(sup.daysLeft, 0);
-  assert.equal(sup.low, true);
-});
-
-test('a very large supply is reported as lasting beyond two years', () => {
-  const d = withStock(1000);
-  assert.equal(supplyLastsUntil(weekendC, d.events, at(MON, 7)).beyondHorizon, true);
-});
-
-// ---------- "I took it earlier" (David's decision, 2026-12-24) ----------
-
-test('a normal tap is taken "now"', () => {
-  const d = withStock(10);
-  const e = d.add(takeDose(nightlyB, d.events, at(MON, 21, 5), d.nextId()));
-  assert.equal(e.takenAt, e.at);
-});
-
-test('took it earlier: counts for the dose time she took it, not when she tapped', () => {
-  const d = withStock(10);
-  // Took the morning dose at 8:05 but only remembered to tap at 15:00
-  const e = d.add(takeDose(twiceD, d.events, at(MON, 15), d.nextId(), { takenAt: at(MON, 8, 5) }));
-  assert.equal(e.slot, 0);
-  assert.equal(e.extra, false);
-  assert.equal(new Date(e.takenAt).getHours(), 8);
-  const ev = d.add(takeDose(twiceD, d.events, at(MON, 20), d.nextId()));
-  assert.equal(ev.slot, 1);
-  assert.equal(ev.extra, false);
-});
-
-test('took it earlier, for a dose time already recorded: asks first, showing it', () => {
-  const d = withStock(10);
-  d.add(takeDose(twiceD, d.events, at(MON, 8), d.nextId()));
-  const r = takeDose(twiceD, d.events, at(MON, 15), d.nextId(), { takenAt: at(MON, 9) });
-  assert.equal(reason(r), 'needsConfirm');
-  assert.equal(!r.ok && 'takes' in r && r.takes.length, 1);
-});
-
-test('took it earlier, last night: goes to yesterday, so tonight is not blocked', () => {
-  const d = withStock(10);
-  // Took the nightly tablet at 23:30 Monday, tapped at 00:20 Tuesday
-  const e = d.add(takeDose(nightlyB, d.events, at(TUE, 0, 20), d.nextId(), { takenAt: at(MON, 23, 30) }));
-  assert.equal(e.localDate, '2027-01-04');
-  assert.equal(todayStatus(nightlyB, d.events, at(TUE, 21)).takes.length, 0);
-  assert.equal(takeDose(nightlyB, d.events, at(TUE, 21), d.nextId()).ok, true);
-});
-
-test("took it earlier uses that day's amount, and the pills come off the count", () => {
-  const d = withStock(10);
-  const e = d.add(takeDose(onceF, d.events, at(MON, 13), d.nextId(), { takenAt: at(MON, 8) }));
-  assert.equal(e.halves, 3);
-  assert.deepEqual(stockFrom(d.events), { wholes: 8, savedHalves: 1 });
-});
-
-test('a time in the future is a typing slip, not recorded', () => {
-  const d = withStock(10);
-  assert.equal(reason(takeDose(twiceD, d.events, at(MON, 8), d.nextId(), { takenAt: at(MON, 20) })), 'futureTime');
-});
-
-test('"lasts until" assumes her set cadence; changing one day changes only that day', () => {
-  const d = withStock(10);
-  d.add(chooseDayAmount(onceF, d.events, at(MON, 7), 0, 2, d.nextId())); // 1 on Monday only
-  // Mon 1 (9 left), then 1½ each weekday: Tue, Wed, Thu, Fri, Mon 11, Tue 12 → Wed 13 can't be covered
-  assert.equal(supplyLastsUntil(onceF, d.events, at(MON, 7)).lastDay, '2027-01-12');
-  assert.equal(todayStatus(onceF, d.events, at(TUE, 7)).nextHalves, 3);
+test('lasts until: empty, last one today, beyond two years, no schedule', () => {
+  const e = withStock(0);
+  const empty = supplyLastsUntil(oneA, e.events, at(MON, 7));
+  assert.equal(empty.empty, true);
+  assert.equal(empty.lastDay, null);
+  const one = withStock(1);
+  const lastToday = supplyLastsUntil(oneA, one.events, at(MON, 9));
+  assert.equal(lastToday.lastDay, '2027-01-04');
+  assert.equal(lastToday.daysLeft, 0);
+  assert.equal(lastToday.low, true);
+  const big = withStock(1000);
+  assert.equal(supplyLastsUntil(weekendC, big.events, at(MON, 7)).beyondHorizon, true);
+  assert.equal(supplyLastsUntil({ ...oneA, days: [] }, big.events, at(MON, 7)).noSchedule, true);
 });
